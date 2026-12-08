@@ -5,7 +5,7 @@ Daily export of Milestone XProtect **cameras** and **hardware** into a dedicated
 | | |
 |---|---|
 | **Source** | Milestone XProtect (Management Server) via `Connect-Vms`, `Get-VmsCameraReport`, `Get-VmsHardware` |
-| **Destination** | `FOXAWSMSAP077` → database `MilestoneReports` |
+| **Destination** | `AWSCORP-BT8RC7C` → database `MilestoneReports` |
 | **Auth (default)** | Windows Integrated Security for SQL; Milestone connection via interactive login or saved profile / Credential Manager |
 | **Safety** | Scripts refuse suspected XProtect/`Surveillance` DB names and never store passwords in the repo |
 
@@ -27,7 +27,7 @@ logs/                          # runtime logs (gitignored except .gitkeep)
 
 ## Prerequisites
 
-1. **Windows** host with network access to the XProtect Management Server and to `FOXAWSMSAP077`.
+1. **Windows** host with network access to the XProtect Management Server and to `AWSCORP-BT8RC7C`.
 2. **Windows PowerShell 5.1** (recommended for MilestonePSTools / MIP SDK).
 3. Modules:
    ```powershell
@@ -51,7 +51,7 @@ notepad .\config\settings.json
 
 Set at least:
 
-- `SqlServer.Server` → `FOXAWSMSAP077`
+- `SqlServer.Server` → `AWSCORP-BT8RC7C`
 - `SqlServer.Database` → `MilestoneReports`
 - `SqlServer.IntegratedSecurity` → `true` (preferred)
 - `Vms.ServerAddress` → your Management Server URL (e.g. `https://vms.example.com`)
@@ -135,7 +135,7 @@ In `settings.json`:
 
 ```json
 "SqlServer": {
-  "Server": "FOXAWSMSAP077",
+  "Server": "AWSCORP-BT8RC7C",
   "Database": "MilestoneReports",
   "IntegratedSecurity": false,
   "Username": "YOUR_SQL_LOGIN"
@@ -152,7 +152,7 @@ New-StoredCredential -Target 'MilestoneReports/SqlAuth' -UserName 'YOUR_SQL_LOGI
 You can also apply `sql\001_CreateSchema.sql` with SSMS or:
 
 ```powershell
-Invoke-Sqlcmd -ServerInstance FOXAWSMSAP077 -Database MilestoneReports -InputFile .\sql\001_CreateSchema.sql -TrustServerCertificate
+Invoke-Sqlcmd -ServerInstance AWSCORP-BT8RC7C -Database MilestoneReports -InputFile .\sql\001_CreateSchema.sql -TrustServerCertificate
 ```
 
 (`SqlServer` PowerShell module optional — the export script applies the same schema via parameterized `SqlClient`.)

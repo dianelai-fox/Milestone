@@ -8,7 +8,7 @@
   Export-MilestoneInventoryToSql.ps1. Run this elevated if the task account
   needs "Log on as a batch job". Prefer a service/task account that:
   - Can Connect-Vms (saved MilestonePSTools profile or Credential Manager)
-  - Has Windows auth rights on FOXAWSMSAP077 / MilestoneReports
+  - Has Windows auth rights on AWSCORP-BT8RC7C / MilestoneReports
 
 .EXAMPLE
   .\Register-DailyExportTask.ps1 -DailyAt '02:30'

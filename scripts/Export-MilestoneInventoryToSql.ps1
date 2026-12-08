@@ -11,7 +11,7 @@
   - MERGE/upserts rows with parameterized SqlClient commands
   - Optionally marks rows missing from this run as IsPresentInLastExport = 0
 
-  Destination defaults to FOXAWSMSAP077 / MilestoneReports with Windows auth.
+  Destination defaults to AWSCORP-BT8RC7C / MilestoneReports with Windows auth.
   Never writes to XProtect's own SQL databases.
 
 .EXAMPLE

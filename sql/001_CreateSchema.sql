@@ -1,6 +1,7 @@
 /*
   Idempotent schema for Milestone camera / hardware inventory exports.
-  Target: SQL Server database MilestoneReports (reporting DB only — never XProtect DBs).
+  Target: SQL Server host AWSCORP-BT8RC7C, database MilestoneReports
+  (reporting DB only — never XProtect DBs).
 */
 
 SET NOCOUNT ON;
