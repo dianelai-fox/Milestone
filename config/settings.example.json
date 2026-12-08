@@ -1,0 +1,26 @@
+{
+  "SqlServer": {
+    "Server": "FOXAWSMSAP077",
+    "Database": "MilestoneReports",
+    "IntegratedSecurity": true,
+    "Encrypt": true,
+    "TrustServerCertificate": true,
+    "ConnectionTimeoutSeconds": 30,
+    "Comment": "Windows Integrated Security is the default. Do NOT point this at XProtect's own SQL databases. For SQL auth, set IntegratedSecurity to false and supply Username; store the password in Windows Credential Manager (target name below) — never put passwords in this file."
+  },
+  "SqlAuthCredentialTarget": "MilestoneReports/SqlAuth",
+  "Vms": {
+    "ServerAddress": "https://YOUR-MANAGEMENT-SERVER",
+    "UseBasicUser": false,
+    "AcceptEula": true,
+    "CredentialTarget": "Milestone/XProtect",
+    "Comment": "Interactive first run: Connect-Vms -ShowDialog -AcceptEula. For scheduled runs, save a Windows Credential Manager entry named by CredentialTarget (or rely on the MilestonePSTools default connection profile after an interactive login as the task account)."
+  },
+  "Export": {
+    "EnableFilter": "All",
+    "IncludeRetentionInfo": false,
+    "IncludeRecordingStats": false,
+    "MarkMissingAsAbsent": true,
+    "LogDirectory": "logs"
+  }
+}
