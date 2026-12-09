@@ -9,7 +9,7 @@
   - Reads cameras via Get-VmsCameraReport, with automatic fallback to
     Get-VmsCamera (+ parent hardware / recording-server cmdlets) when the
     report cmdlet fails on older or incompatible XProtect builds
-    (e.g. FillChildren / hw.IDRecorder error 4104)
+    (e.g. FillChildren / hw.IDRecorder error 4104) or returns no rows
   - Reads hardware via Get-VmsHardware (+ optional settings for MAC/firmware)
   - MERGE/upserts rows with parameterized SqlClient commands
   - Optionally marks rows missing from this run as IsPresentInLastExport = 0
@@ -34,7 +34,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.1.0'
+$ScriptVersion = '1.1.1'
 
 Import-Module (Join-Path $PSScriptRoot 'MilestoneSql.psm1') -Force
 
@@ -60,6 +60,102 @@ function Get-PropertyValue {
     $prop = $Object.PSObject.Properties[$Name]
     if ($prop) { return $prop.Value }
     return $null
+}
+
+function Resolve-VmsGuid {
+    <#
+      ConfigurationItem objects can expose Id as Guid and/or as a path string like Camera[guid].
+    #>
+    param($Value)
+    if ($null -eq $Value -or $Value -eq '') { return $null }
+    if ($Value -is [guid]) { return [guid]$Value }
+
+    $text = [string]$Value
+    try {
+        return [guid]$text
+    }
+    catch {
+        # continue
+    }
+
+    if ($text -match '\[([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})\]') {
+        return [guid]$Matches[1]
+    }
+    if ($text -match '([0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12})') {
+        return [guid]$Matches[1]
+    }
+    return $null
+}
+
+function Get-RowObjectGuid {
+    param(
+        $Object,
+        [string[]]$PropertyNames = @('Id', 'CameraId', 'HardwareId')
+    )
+    if ($null -eq $Object) { return $null }
+
+    # Nested array from a bad return path — not a camera row.
+    if ($Object -is [System.Array]) { return $null }
+
+    foreach ($name in $PropertyNames) {
+        $guid = Resolve-VmsGuid (Get-PropertyValue $Object $name)
+        if ($guid) { return $guid }
+    }
+
+    # Prefer direct member access; PowerShell may bind the Guid Id overload.
+    try {
+        $guid = Resolve-VmsGuid $Object.Id
+        if ($guid) { return $guid }
+    }
+    catch {
+        # ignore
+    }
+
+    $fqid = Get-PropertyValue $Object 'FQID'
+    if ($fqid) {
+        $guid = Resolve-VmsGuid (Get-PropertyValue $fqid 'ObjectId')
+        if ($guid) { return $guid }
+        try {
+            $guid = Resolve-VmsGuid $fqid.ObjectId
+            if ($guid) { return $guid }
+        }
+        catch {
+            # ignore
+        }
+    }
+
+    # Only accept Path values that look like ConfigurationItem paths (avoid wrong parent GUIDs).
+    $path = Get-PropertyValue $Object 'Path'
+    if ($path -and $path -match '^(Camera|Hardware|RecordingServer)\[') {
+        $guid = Resolve-VmsGuid $path
+        if ($guid) { return $guid }
+    }
+
+    return $null
+}
+
+function ConvertTo-FlatObjectArray {
+    <#
+      Flatten one level of accidental nesting from pipeline return quirks.
+      Returns object[] without going through the pipeline (avoids unwrap bugs).
+    #>
+    param($InputObject)
+
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @($InputObject)) {
+        if ($null -eq $item) { continue }
+        if (($item -is [System.Array] -or ($item -is [System.Collections.IList])) -and -not ($item -is [string]) -and -not ($item -is [System.Collections.IDictionary])) {
+            # Nested array of rows (the v1.1.0 Write-Output -NoEnumerate bug).
+            if ($item.Count -gt 0 -and $null -ne (Get-PropertyValue $item[0] 'Id')) {
+                foreach ($child in $item) {
+                    if ($null -ne $child) { [void]$list.Add($child) }
+                }
+                continue
+            }
+        }
+        [void]$list.Add($item)
+    }
+    return $list.ToArray()
 }
 
 function Test-IsCameraReportIncompatibleError {
@@ -105,8 +201,10 @@ function New-CameraInventoryRow {
         if (-not $recorderUri) { $recorderUri = Get-PropertyValue $Recorder 'Uri' }
     }
 
+    $cameraId = Get-RowObjectGuid -Object $Camera -PropertyNames @('Id', 'CameraId')
+
     return [pscustomobject]@{
-        Id                           = Get-PropertyValue $Camera 'Id'
+        Id                           = $cameraId
         Name                         = Get-PropertyValue $Camera 'Name'
         Channel                      = Get-PropertyValue $Camera 'Channel'
         Enabled                      = Get-PropertyValue $Camera 'Enabled'
@@ -121,7 +219,7 @@ function New-CameraInventoryRow {
         StatusTime                   = $null
         GpsCoordinates               = Get-PropertyValue $Camera 'GpsCoordinates'
         HardwareName                 = if ($Hardware) { Get-PropertyValue $Hardware 'Name' } else { $null }
-        HardwareId                   = if ($Hardware) { Get-PropertyValue $Hardware 'Id' } else { $null }
+        HardwareId                   = if ($Hardware) { Get-RowObjectGuid -Object $Hardware -PropertyNames @('Id', 'HardwareId') } else { $null }
         Model                        = if ($Hardware) { Get-PropertyValue $Hardware 'Model' } else { $null }
         Address                      = if ($Hardware) { Get-PropertyValue $Hardware 'Address' } else { $null }
         MAC                          = $mac
@@ -134,7 +232,7 @@ function New-CameraInventoryRow {
         } else { $null }
         RecorderName                 = if ($Recorder) { Get-PropertyValue $Recorder 'Name' } else { $null }
         RecorderUri                  = $recorderUri
-        RecorderId                   = if ($Recorder) { Get-PropertyValue $Recorder 'Id' } else { $null }
+        RecorderId                   = if ($Recorder) { Get-RowObjectGuid -Object $Recorder -PropertyNames @('Id', 'RecorderId') } else { $null }
         LiveStream                   = $null
         LiveStreamMode               = $null
         ConfiguredLiveResolution     = $null
@@ -242,7 +340,9 @@ function Get-CameraRowsFromVmsCamera {
         }
     }
 
-    return @($rows.ToArray())
+    # Unary comma prevents PowerShell from enumerating the List into the pipeline
+    # (otherwise `$x = Get-CameraRowsFromVmsCamera` would keep only the last camera).
+    return , $rows
 }
 
 function Get-CameraInventoryRows {
@@ -254,9 +354,17 @@ function Get-CameraInventoryRows {
         [bool]$ForceCameraCmdlet
     )
 
+    # Always assign through $script:CameraInventoryRows to avoid pipeline array unwrap bugs
+    # (v1.1.0 used Write-Output -NoEnumerate, which nested the array and caused 0 dbo.Camera MERGEs).
+    $script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
+    $script:CameraInventorySource = 'none'
+
     if ($ForceCameraCmdlet) {
         Write-ExportLog "Collecting cameras via Get-VmsCamera fallback (-ForceCameraCmdlet, EnableFilter=$EnableFilter)..."
-        Write-Output -NoEnumerate (Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter)
+        $fallbackRows = Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
+        foreach ($row in $fallbackRows) { [void]$script:CameraInventoryRows.Add($row) }
+        $script:CameraInventorySource = 'Get-VmsCamera (-ForceCameraCmdlet)'
+        Write-ExportLog "Camera source: $($script:CameraInventorySource)"
         return
     }
 
@@ -267,20 +375,33 @@ function Get-CameraInventoryRows {
 
     try {
         $reportRows = @(Get-VmsCameraReport @cameraParams -ErrorAction Stop)
-        Write-ExportLog 'Camera source: Get-VmsCameraReport'
-        Write-Output -NoEnumerate $reportRows
+        if ($reportRows.Count -eq 0) {
+            Write-ExportLog 'Get-VmsCameraReport returned 0 rows; trying Get-VmsCamera fallback...' -Level 'WARN'
+            $fallbackRows = Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
+            if ($fallbackRows.Count -gt 0) {
+                foreach ($row in $fallbackRows) { [void]$script:CameraInventoryRows.Add($row) }
+                $script:CameraInventorySource = 'Get-VmsCamera (empty-report fallback)'
+                Write-ExportLog "Camera source: $($script:CameraInventorySource)"
+                return
+            }
+        }
+
+        foreach ($row in $reportRows) { [void]$script:CameraInventoryRows.Add($row) }
+        $script:CameraInventorySource = 'Get-VmsCameraReport'
+        Write-ExportLog "Camera source: $($script:CameraInventorySource)"
         return
     }
     catch {
-        if (-not (Test-IsCameraReportIncompatibleError -ErrorRecord $_)) {
+        $compatible = Test-IsCameraReportIncompatibleError -ErrorRecord $_
+        Write-ExportLog ("Get-VmsCameraReport failed ({0}); attempting Get-VmsCamera fallback." -f $_.Exception.Message) -Level 'WARN'
+        $fallbackRows = Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
+        foreach ($row in $fallbackRows) { [void]$script:CameraInventoryRows.Add($row) }
+        $script:CameraInventorySource = 'Get-VmsCamera (error fallback)'
+        Write-ExportLog "Camera source: $($script:CameraInventorySource); fallback rows=$($script:CameraInventoryRows.Count)"
+
+        if ($script:CameraInventoryRows.Count -eq 0 -and -not $compatible) {
             throw
         }
-
-        Write-ExportLog ("Get-VmsCameraReport failed ({0}); falling back to Get-VmsCamera." -f $_.Exception.Message) -Level 'WARN'
-        $fallbackRows = Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
-        Write-ExportLog 'Camera source: Get-VmsCamera (fallback)'
-        Write-Output -NoEnumerate $fallbackRows
-        return
     }
 }
 
@@ -293,8 +414,10 @@ function Merge-CameraRow {
         [datetime]$SeenUtc
     )
 
-    $cameraId = ConvertTo-SqlGuid (Get-PropertyValue $Row 'Id')
+    $cameraId = Get-RowObjectGuid -Object $Row -PropertyNames @('Id', 'CameraId')
     if (-not $cameraId) {
+        $rowName = ConvertTo-SqlString (Get-PropertyValue $Row 'Name') 128
+        Write-ExportLog ("Skipping camera MERGE; no usable CameraId (Name='$rowName').") -Level 'WARN'
         return 0
     }
 
@@ -396,7 +519,7 @@ WHEN NOT MATCHED THEN INSERT (
         '@StatusTime'                   = ConvertTo-SqlDateTime (Get-PropertyValue $Row 'StatusTime')
         '@GpsCoordinates'               = ConvertTo-SqlString (Get-PropertyValue $Row 'GpsCoordinates') 128
         '@HardwareName'                 = ConvertTo-SqlString (Get-PropertyValue $Row 'HardwareName') 512
-        '@HardwareId'                   = ConvertTo-SqlGuid (Get-PropertyValue $Row 'HardwareId')
+        '@HardwareId'                   = (Resolve-VmsGuid (Get-PropertyValue $Row 'HardwareId'))
         '@Model'                        = ConvertTo-SqlString (Get-PropertyValue $Row 'Model') 256
         '@Address'                      = ConvertTo-SqlString (Get-PropertyValue $Row 'Address') 1024
         '@MAC'                          = ConvertTo-SqlString (Get-PropertyValue $Row 'MAC') 64
@@ -405,7 +528,7 @@ WHEN NOT MATCHED THEN INSERT (
         '@Driver'                       = ConvertTo-SqlString (Get-PropertyValue $Row 'Driver') 256
         '@RecorderName'                 = ConvertTo-SqlString (Get-PropertyValue $Row 'RecorderName') 512
         '@RecorderUri'                  = ConvertTo-SqlString (Get-PropertyValue $Row 'RecorderUri') 1024
-        '@RecorderId'                   = ConvertTo-SqlGuid (Get-PropertyValue $Row 'RecorderId')
+        '@RecorderId'                   = (Resolve-VmsGuid (Get-PropertyValue $Row 'RecorderId'))
         '@LiveStream'                   = ConvertTo-SqlString (Get-PropertyValue $Row 'LiveStream') 256
         '@LiveStreamMode'               = ConvertTo-SqlString (Get-PropertyValue $Row 'LiveStreamMode') 64
         '@ConfiguredLiveResolution'     = ConvertTo-SqlString (Get-PropertyValue $Row 'ConfiguredLiveResolution') 64
@@ -447,8 +570,10 @@ function Merge-HardwareRow {
         [datetime]$SeenUtc
     )
 
-    $hardwareId = ConvertTo-SqlGuid (Get-PropertyValue $Row 'Id')
+    $hardwareId = Get-RowObjectGuid -Object $Row -PropertyNames @('Id', 'HardwareId')
     if (-not $hardwareId) {
+        $rowName = ConvertTo-SqlString (Get-PropertyValue $Row 'Name') 128
+        Write-ExportLog ("Skipping hardware MERGE; no usable HardwareId (Name='$rowName').") -Level 'WARN'
         return 0
     }
 
@@ -504,7 +629,7 @@ WHEN NOT MATCHED THEN INSERT (
         '@DriverNumber'        = ConvertTo-SqlInt (Get-PropertyValue $Row 'DriverNumber')
         '@DriverName'          = ConvertTo-SqlString (Get-PropertyValue $Row 'DriverName') 256
         '@RecordingServerName' = ConvertTo-SqlString (Get-PropertyValue $Row 'RecordingServerName') 512
-        '@RecordingServerId'   = ConvertTo-SqlGuid (Get-PropertyValue $Row 'RecordingServerId')
+        '@RecordingServerId'   = (Resolve-VmsGuid (Get-PropertyValue $Row 'RecordingServerId'))
         '@LastSeenUtc'         = $SeenUtc
         '@LastExportRunId'     = $ExportRunId
     }
@@ -562,12 +687,28 @@ $includeRetention = ($export -and $export.IncludeRetentionInfo)
 $includeRecordingStats = ($export -and $export.IncludeRecordingStats)
 $markMissing = if ($export -and $null -ne $export.MarkMissingAsAbsent) { [bool]$export.MarkMissingAsAbsent } else { $true }
 
-$cameras = @(Get-CameraInventoryRows `
-        -EnableFilter $enableFilter `
-        -IncludeRetentionInfo ([bool]$includeRetention) `
-        -IncludeRecordingStats ([bool]$includeRecordingStats) `
-        -ForceCameraCmdlet:$ForceCameraCmdlet)
-Write-ExportLog ("Cameras returned: {0}" -f $cameras.Count)
+$script:CameraInventoryRows = $null
+$script:CameraInventorySource = 'none'
+Get-CameraInventoryRows `
+    -EnableFilter $enableFilter `
+    -IncludeRetentionInfo ([bool]$includeRetention) `
+    -IncludeRecordingStats ([bool]$includeRecordingStats) `
+    -ForceCameraCmdlet:$ForceCameraCmdlet | Out-Null
+
+$cameras = @($script:CameraInventoryRows)
+# Defense in depth against a nested array from older return patterns.
+if ($cameras.Count -eq 1 -and ($cameras[0] -is [System.Array] -or $cameras[0] -is [System.Collections.IList]) -and -not ($cameras[0] -is [string])) {
+    Write-ExportLog 'Flattening nested camera array from inventory collector.' -Level 'WARN'
+    $cameras = @(ConvertTo-FlatObjectArray -InputObject $cameras)
+}
+
+Write-ExportLog ("Cameras returned: {0} (source={1})" -f $cameras.Count, $script:CameraInventorySource)
+if ($cameras.Count -gt 0) {
+    $sample = $cameras[0]
+    Write-ExportLog ("Camera sample: Name='{0}' Id='{1}'" -f `
+        (ConvertTo-SqlString (Get-PropertyValue $sample 'Name') 128), `
+        (Get-RowObjectGuid -Object $sample -PropertyNames @('Id', 'CameraId')))
+}
 
 Write-ExportLog "Collecting hardware (Get-VmsHardware, EnableFilter=$enableFilter)..."
 $hardwareItems = @(Get-VmsHardware -EnableFilter $enableFilter)
@@ -597,7 +738,7 @@ $hardwareRows = foreach ($hw in $hardwareItems) {
     }
 
     [pscustomobject]@{
-        Id                   = $hw.Id
+        Id                   = Get-RowObjectGuid -Object $hw -PropertyNames @('Id', 'HardwareId')
         Name                 = $hw.Name
         Description          = Get-PropertyValue $hw 'Description'
         Enabled              = Get-PropertyValue $hw 'Enabled'
@@ -609,7 +750,7 @@ $hardwareRows = foreach ($hw in $hardwareItems) {
         DriverNumber         = Get-PropertyValue $hw 'DriverNumber'
         DriverName           = Get-PropertyValue $hw 'DriverName'
         RecordingServerName  = $parentName
-        RecordingServerId    = $parentId
+        RecordingServerId    = Resolve-VmsGuid $parentId
     }
 }
 Write-ExportLog ("Hardware returned: {0}" -f @($hardwareRows).Count)
@@ -618,7 +759,9 @@ $seenUtc = (Get-Date).ToUniversalTime()
 $conn = New-MilestoneSqlConnection -ConnectionString $connectionString
 $exportRunId = $null
 $cameraUpserts = 0
+$cameraSkipped = 0
 $hardwareUpserts = 0
+$hardwareSkipped = 0
 $camerasAbsent = 0
 $hardwareAbsent = 0
 
@@ -639,11 +782,30 @@ VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion);
     $tx = $conn.BeginTransaction()
     try {
         foreach ($cam in $cameras) {
-            $cameraUpserts += [int](Merge-CameraRow -Connection $conn -Transaction $tx -Row $cam -ExportRunId $exportRunId -SeenUtc $seenUtc)
+            $merged = [int](Merge-CameraRow -Connection $conn -Transaction $tx -Row $cam -ExportRunId $exportRunId -SeenUtc $seenUtc)
+            if ($merged -gt 0) {
+                $cameraUpserts += $merged
+            }
+            else {
+                $cameraSkipped++
+            }
         }
 
         foreach ($hw in $hardwareRows) {
-            $hardwareUpserts += [int](Merge-HardwareRow -Connection $conn -Transaction $tx -Row $hw -ExportRunId $exportRunId -SeenUtc $seenUtc)
+            $merged = [int](Merge-HardwareRow -Connection $conn -Transaction $tx -Row $hw -ExportRunId $exportRunId -SeenUtc $seenUtc)
+            if ($merged -gt 0) {
+                $hardwareUpserts += $merged
+            }
+            else {
+                $hardwareSkipped++
+            }
+        }
+
+        if ($cameras.Count -gt 0 -and $cameraUpserts -eq 0) {
+            throw @"
+Collected $($cameras.Count) camera object(s) from $($script:CameraInventorySource) but MERGE wrote 0 dbo.Camera rows (skipped=$cameraSkipped).
+Likely CameraId mapping failure. Confirm script version is $ScriptVersion and inspect the camera sample log line.
+"@
         }
 
         if ($markMissing) {
@@ -684,11 +846,11 @@ WHERE ExportRunId = @ExportRunId;
         '@HardwareRowsUpserted'   = $hardwareUpserts
         '@CamerasMarkedAbsent'    = $camerasAbsent
         '@HardwareMarkedAbsent'  = $hardwareAbsent
-        '@Message'                = "Cameras=$($cameras.Count); Hardware=$(@($hardwareRows).Count)"
+        '@Message'                = "Cameras=$($cameras.Count); CameraSource=$($script:CameraInventorySource); CameraSkipped=$cameraSkipped; Hardware=$(@($hardwareRows).Count); HardwareSkipped=$hardwareSkipped"
         '@ExportRunId'            = $exportRunId
     })
 
-    Write-ExportLog "Succeeded. Camera MERGE statements=$cameraUpserts; Hardware MERGE statements=$hardwareUpserts; CamerasMarkedAbsent=$camerasAbsent; HardwareMarkedAbsent=$hardwareAbsent"
+    Write-ExportLog "Succeeded. Camera MERGE statements=$cameraUpserts (skipped=$cameraSkipped); Hardware MERGE statements=$hardwareUpserts (skipped=$hardwareSkipped); CamerasMarkedAbsent=$camerasAbsent; HardwareMarkedAbsent=$hardwareAbsent"
 }
 catch {
     Write-ExportLog ("FAILED: {0}" -f $_.Exception.Message) -Level 'ERROR'
