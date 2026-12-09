@@ -21,6 +21,7 @@
     "IncludeRetentionInfo": false,
     "IncludeRecordingStats": false,
     "MarkMissingAsAbsent": true,
-    "LogDirectory": "logs"
+    "LogDirectory": "logs",
+    "Comment": "Camera inventory tries Get-VmsCameraReport first, then falls back to Get-VmsCamera on FillChildren/hw.IDRecorder errors. Pass -ForceCameraCmdlet to skip the report cmdlet."
   }
 }

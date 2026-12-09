@@ -91,9 +91,15 @@ Optional dry check of settings/path only:
 
 | Table | Source | Key | Behavior |
 |---|---|---|---|
-| `dbo.Camera` | `Get-VmsCameraReport` | `CameraId` (VMS GUID) | Parameterized `MERGE` upsert |
+| `dbo.Camera` | `Get-VmsCameraReport`, with automatic fallback to `Get-VmsCamera` (+ parent hardware / recording server) when the report cmdlet hits XProtect incompatibilities such as `FillChildren` / `hw.IDRecorder` error 4104 | `CameraId` (VMS GUID) | Parameterized `MERGE` upsert |
 | `dbo.Hardware` | `Get-VmsHardware` (+ settings/parent lookups) | `HardwareId` | Parameterized `MERGE` upsert |
 | `dbo.ExportRun` | script | identity | One row per run with counts/status |
+
+Fallback rows still populate identity, enablement, hardware, and recorder fields used by reporting; live/status/retention columns from `Get-VmsCameraReport` may be null when the fallback path is used. Force the fallback with:
+
+```powershell
+.\Export-MilestoneInventoryToSql.ps1 -ShowDialog -ForceCameraCmdlet
+```
 
 Rows not seen in the latest successful collection are marked `IsPresentInLastExport = 0` (configurable via `Export.MarkMissingAsAbsent`). They are **not** hard-deleted.
 

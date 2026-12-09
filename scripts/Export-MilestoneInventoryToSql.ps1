@@ -6,7 +6,10 @@
 .DESCRIPTION
   Daily-safe inventory sync:
   - Ensures dbo.Camera / dbo.Hardware / dbo.ExportRun exist (idempotent)
-  - Reads cameras via Get-VmsCameraReport
+  - Reads cameras via Get-VmsCameraReport, with automatic fallback to
+    Get-VmsCamera (+ parent hardware / recording-server cmdlets) when the
+    report cmdlet fails on older or incompatible XProtect builds
+    (e.g. FillChildren / hw.IDRecorder error 4104)
   - Reads hardware via Get-VmsHardware (+ optional settings for MAC/firmware)
   - MERGE/upserts rows with parameterized SqlClient commands
   - Optionally marks rows missing from this run as IsPresentInLastExport = 0
@@ -18,19 +21,20 @@
   .\Export-MilestoneInventoryToSql.ps1 -ShowDialog
 
 .EXAMPLE
-  .\Export-MilestoneInventoryToSql.ps1
+  .\Export-MilestoneInventoryToSql.ps1 -ForceCameraCmdlet
 #>
 [CmdletBinding()]
 param(
     [string]$SettingsPath,
     [switch]$ShowDialog,
     [switch]$SkipConnect,
+    [switch]$ForceCameraCmdlet,
     [switch]$WhatIf
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.0.0'
+$ScriptVersion = '1.1.0'
 
 Import-Module (Join-Path $PSScriptRoot 'MilestoneSql.psm1') -Force
 
@@ -56,6 +60,228 @@ function Get-PropertyValue {
     $prop = $Object.PSObject.Properties[$Name]
     if ($prop) { return $prop.Value }
     return $null
+}
+
+function Test-IsCameraReportIncompatibleError {
+    param(
+        [Parameter(Mandatory)]
+        [System.Management.Automation.ErrorRecord]$ErrorRecord
+    )
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    $ex = $ErrorRecord.Exception
+    while ($ex) {
+        [void]$parts.Add([string]$ex.Message)
+        $ex = $ex.InnerException
+    }
+    if ($ErrorRecord.ErrorDetails -and $ErrorRecord.ErrorDetails.Message) {
+        [void]$parts.Add([string]$ErrorRecord.ErrorDetails.Message)
+    }
+
+    $text = ($parts -join ' ')
+    return [bool]($text -match 'FillChildren|IDRecorder|error code\s*4104|multi-part identifier')
+}
+
+function New-CameraInventoryRow {
+    param(
+        $Camera,
+        $Hardware,
+        $Recorder,
+        $HardwareSettings
+    )
+
+    $mac = $null
+    $firmware = $null
+    if ($HardwareSettings) {
+        $mac = Get-PropertyValue $HardwareSettings 'MACAddress'
+        if (-not $mac) { $mac = Get-PropertyValue $HardwareSettings 'MacAddress' }
+        $firmware = Get-PropertyValue $HardwareSettings 'Firmware'
+        if (-not $firmware) { $firmware = Get-PropertyValue $HardwareSettings 'FirmwareVersion' }
+    }
+
+    $recorderUri = $null
+    if ($Recorder) {
+        $recorderUri = Get-PropertyValue $Recorder 'WebServerUri'
+        if (-not $recorderUri) { $recorderUri = Get-PropertyValue $Recorder 'Uri' }
+    }
+
+    return [pscustomobject]@{
+        Id                           = Get-PropertyValue $Camera 'Id'
+        Name                         = Get-PropertyValue $Camera 'Name'
+        Channel                      = Get-PropertyValue $Camera 'Channel'
+        Enabled                      = Get-PropertyValue $Camera 'Enabled'
+        State                        = Get-PropertyValue $Camera 'State'
+        LastModified                 = Get-PropertyValue $Camera 'LastModified'
+        IsStarted                    = $null
+        IsMotionDetected             = $null
+        IsRecording                  = $null
+        IsInOverflow                 = $null
+        ErrorNotLicensed             = $null
+        ErrorNoConnection            = $null
+        StatusTime                   = $null
+        GpsCoordinates               = Get-PropertyValue $Camera 'GpsCoordinates'
+        HardwareName                 = if ($Hardware) { Get-PropertyValue $Hardware 'Name' } else { $null }
+        HardwareId                   = if ($Hardware) { Get-PropertyValue $Hardware 'Id' } else { $null }
+        Model                        = if ($Hardware) { Get-PropertyValue $Hardware 'Model' } else { $null }
+        Address                      = if ($Hardware) { Get-PropertyValue $Hardware 'Address' } else { $null }
+        MAC                          = $mac
+        Firmware                     = $firmware
+        DriverFamily                 = if ($Hardware) { Get-PropertyValue $Hardware 'DriverFamily' } else { $null }
+        Driver                       = if ($Hardware) {
+            $driver = Get-PropertyValue $Hardware 'DriverName'
+            if (-not $driver) { $driver = Get-PropertyValue $Hardware 'Driver' }
+            $driver
+        } else { $null }
+        RecorderName                 = if ($Recorder) { Get-PropertyValue $Recorder 'Name' } else { $null }
+        RecorderUri                  = $recorderUri
+        RecorderId                   = if ($Recorder) { Get-PropertyValue $Recorder 'Id' } else { $null }
+        LiveStream                   = $null
+        LiveStreamMode               = $null
+        ConfiguredLiveResolution     = $null
+        ConfiguredLiveCodec          = $null
+        ConfiguredLiveFPS            = $null
+        RecordedStream               = $null
+        RecordedStreamMode           = $null
+        ConfiguredRecordedResolution = $null
+        ConfiguredRecordedCodec      = $null
+        ConfiguredRecordedFPS        = $null
+        RecordingEnabled             = Get-PropertyValue $Camera 'RecordingEnabled'
+        RecordKeyframesOnly          = $null
+        PrebufferEnabled             = $null
+        PrebufferSeconds             = $null
+        RecordingStorageName         = $null
+        RecordingPath                = $null
+        ExpectedRetentionDays        = $null
+        PercentRecordedOneWeek       = $null
+        MediaDatabaseBegin           = $null
+        MediaDatabaseEnd             = $null
+        UsedSpaceInGB                = $null
+        ActualRetentionDays          = $null
+        MeetsRetentionPolicy         = $null
+        MotionEnabled                = $null
+        PrivacyMaskEnabled           = $null
+    }
+}
+
+function Get-CameraRowsFromVmsCamera {
+    <#
+      Build dbo.Camera-compatible rows without Get-VmsCameraReport.
+      Walks RecordingServer → Hardware → Camera when possible; falls back to a flat Get-VmsCamera pass.
+    #>
+    param(
+        [Parameter(Mandatory)]
+        [string]$EnableFilter
+    )
+
+    $rows = New-Object System.Collections.Generic.List[object]
+
+    $recorders = @()
+    try {
+        $recorders = @(Get-VmsRecordingServer -ErrorAction Stop)
+    }
+    catch {
+        Write-ExportLog ("Get-VmsRecordingServer failed ({0}); using flat Get-VmsCamera." -f $_.Exception.Message) -Level 'WARN'
+    }
+
+    foreach ($recorder in $recorders) {
+        $hardwareList = @()
+        try {
+            $hardwareList = @($recorder | Get-VmsHardware -EnableFilter $EnableFilter -ErrorAction Stop)
+        }
+        catch {
+            try {
+                $hardwareList = @(Get-VmsHardware -RecordingServer $recorder -EnableFilter $EnableFilter -ErrorAction Stop)
+            }
+            catch {
+                Write-ExportLog ("Hardware lookup failed for recorder '{0}': {1}" -f $recorder.Name, $_.Exception.Message) -Level 'WARN'
+                continue
+            }
+        }
+
+        foreach ($hw in $hardwareList) {
+            $hwSettings = $null
+            try {
+                $hwSettings = $hw | Get-HardwareSetting -ErrorAction Stop
+            }
+            catch {
+                # optional
+            }
+
+            $camerasOnHw = @()
+            try {
+                $camerasOnHw = @($hw | Get-VmsCamera -EnableFilter $EnableFilter -ErrorAction Stop)
+            }
+            catch {
+                try {
+                    $camerasOnHw = @(Get-VmsCamera -Hardware $hw -EnableFilter $EnableFilter -ErrorAction Stop)
+                }
+                catch {
+                    Write-ExportLog ("Camera lookup failed for hardware '{0}': {1}" -f $hw.Name, $_.Exception.Message) -Level 'WARN'
+                    continue
+                }
+            }
+
+            foreach ($cam in $camerasOnHw) {
+                [void]$rows.Add((New-CameraInventoryRow -Camera $cam -Hardware $hw -Recorder $recorder -HardwareSettings $hwSettings))
+            }
+        }
+    }
+
+    if ($rows.Count -eq 0) {
+        Write-ExportLog 'Hierarchical camera walk returned 0 rows; trying Get-VmsCamera -EnableFilter...' -Level 'WARN'
+        foreach ($cam in @(Get-VmsCamera -EnableFilter $EnableFilter -ErrorAction Stop)) {
+            $hw = $null
+            $recorder = $null
+            $hwSettings = $null
+            try { $hw = $cam | Get-VmsParentItem -ErrorAction Stop } catch { }
+            if ($hw) {
+                try { $recorder = $hw | Get-VmsParentItem -ErrorAction Stop } catch { }
+                try { $hwSettings = $hw | Get-HardwareSetting -ErrorAction Stop } catch { }
+            }
+            [void]$rows.Add((New-CameraInventoryRow -Camera $cam -Hardware $hw -Recorder $recorder -HardwareSettings $hwSettings))
+        }
+    }
+
+    return @($rows.ToArray())
+}
+
+function Get-CameraInventoryRows {
+    param(
+        [Parameter(Mandatory)]
+        [string]$EnableFilter,
+        [bool]$IncludeRetentionInfo,
+        [bool]$IncludeRecordingStats,
+        [bool]$ForceCameraCmdlet
+    )
+
+    if ($ForceCameraCmdlet) {
+        Write-ExportLog "Collecting cameras via Get-VmsCamera fallback (-ForceCameraCmdlet, EnableFilter=$EnableFilter)..."
+        Write-Output -NoEnumerate (Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter)
+        return
+    }
+
+    Write-ExportLog "Collecting cameras (Get-VmsCameraReport, EnableFilter=$EnableFilter)..."
+    $cameraParams = @{ EnableFilter = $EnableFilter }
+    if ($IncludeRetentionInfo) { $cameraParams['IncludeRetentionInfo'] = $true }
+    if ($IncludeRecordingStats) { $cameraParams['IncludeRecordingStats'] = $true }
+
+    try {
+        $reportRows = @(Get-VmsCameraReport @cameraParams -ErrorAction Stop)
+        Write-ExportLog 'Camera source: Get-VmsCameraReport'
+        Write-Output -NoEnumerate $reportRows
+        return
+    }
+    catch {
+        if (-not (Test-IsCameraReportIncompatibleError -ErrorRecord $_)) {
+            throw
+        }
+
+        Write-ExportLog ("Get-VmsCameraReport failed ({0}); falling back to Get-VmsCamera." -f $_.Exception.Message) -Level 'WARN'
+        $fallbackRows = Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
+        Write-ExportLog 'Camera source: Get-VmsCamera (fallback)'
+        Write-Output -NoEnumerate $fallbackRows
+        return
+    }
 }
 
 function Merge-CameraRow {
@@ -336,11 +562,11 @@ $includeRetention = ($export -and $export.IncludeRetentionInfo)
 $includeRecordingStats = ($export -and $export.IncludeRecordingStats)
 $markMissing = if ($export -and $null -ne $export.MarkMissingAsAbsent) { [bool]$export.MarkMissingAsAbsent } else { $true }
 
-Write-ExportLog "Collecting cameras (Get-VmsCameraReport, EnableFilter=$enableFilter)..."
-$cameraParams = @{ EnableFilter = $enableFilter }
-if ($includeRetention) { $cameraParams['IncludeRetentionInfo'] = $true }
-if ($includeRecordingStats) { $cameraParams['IncludeRecordingStats'] = $true }
-$cameras = @(Get-VmsCameraReport @cameraParams)
+$cameras = @(Get-CameraInventoryRows `
+        -EnableFilter $enableFilter `
+        -IncludeRetentionInfo ([bool]$includeRetention) `
+        -IncludeRecordingStats ([bool]$includeRecordingStats) `
+        -ForceCameraCmdlet:$ForceCameraCmdlet)
 Write-ExportLog ("Cameras returned: {0}" -f $cameras.Count)
 
 Write-ExportLog "Collecting hardware (Get-VmsHardware, EnableFilter=$enableFilter)..."
