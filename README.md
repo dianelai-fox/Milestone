@@ -95,7 +95,17 @@ Optional dry check of settings/path only:
 | `dbo.Hardware` | `Get-VmsHardware` (+ settings/parent lookups) | `HardwareId` | Parameterized `MERGE` upsert |
 | `dbo.ExportRun` | script | identity | One row per run with counts/status |
 
-Fallback rows still populate identity, enablement, hardware, and recorder fields used by reporting; live/status/retention columns from `Get-VmsCameraReport` may be null when the fallback path is used. Force the fallback with:
+Fallback rows still populate identity, enablement, hardware, and recorder fields. When `Get-VmsCameraReport` fails (or you force `-CameraSource Camera`), **v1.3.2+** fills recording/storage/retention columns via alternate MilestonePSTools APIs:
+
+| `dbo.Camera` column | Fallback source |
+|---|---|
+| `RecordKeyframesOnly`, `PrebufferEnabled`, `PrebufferSeconds` | Camera CLR properties from `Get-VmsCamera` |
+| `RecordingStorageName`, `RecordingPath`, `ExpectedRetentionDays` | `Get-VmsStorage` + `Get-VmsStorageRetention` |
+| `MediaDatabaseBegin`, `MediaDatabaseEnd`, `ActualRetentionDays`, `MeetsRetentionPolicy` | `Get-PlaybackInfo` (toggle with `Export.IncludePlaybackInfo`) |
+| `UsedSpaceInGB` | `Get-VideoDeviceStatistics` / `Get-RecorderStatusService2` (toggle with `Export.IncludeUsedSpace`) |
+| `PercentRecordedOneWeek` | Report-only — stays null on the fallback path |
+
+Force the fallback with:
 
 ```powershell
 .\Export-MilestoneInventoryToSql.ps1 -ShowDialog -ForceCameraCmdlet
@@ -108,7 +118,7 @@ Script **v1.3.0+** runs a SQL preflight (connect + create/verify tables) and ins
 .\Export-MilestoneInventoryToSql.ps1 -ShowDialog -CameraSource Camera
 ```
 
-Confirm the log shows `script 1.3.1+`, `SQL preflight: PASSED`, `ExportRunId=… (created before VMS collect)`, `Sample properties […]`, and `Camera sample mapped filled/blank` lines.
+Confirm the log shows `script 1.3.2+`, `SQL preflight: PASSED`, `ExportRunId=… (created before VMS collect)`, `Used-space cache:…`, `Sample properties [Get-VmsStorage]` / `[Get-PlaybackInfo]`, and `Camera sample mapped filled/blank` lines covering `PrebufferEnabled`, `RecordingStorageName`, and `ExpectedRetentionDays`.
 
 Rows not seen in the latest successful collection are marked `IsPresentInLastExport = 0` (configurable via `Export.MarkMissingAsAbsent`). They are **not** hard-deleted.
 

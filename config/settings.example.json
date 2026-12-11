@@ -20,8 +20,10 @@
     "EnableFilter": "All",
     "IncludeRetentionInfo": false,
     "IncludeRecordingStats": false,
+    "IncludePlaybackInfo": true,
+    "IncludeUsedSpace": true,
     "MarkMissingAsAbsent": true,
     "LogDirectory": "logs",
-    "Comment": "Camera inventory tries Get-VmsCameraReport first, then falls back to Get-VmsCamera on FillChildren/hw.IDRecorder errors. Pass -ForceCameraCmdlet to skip the report cmdlet."
+    "Comment": "Camera inventory tries Get-VmsCameraReport first, then falls back to Get-VmsCamera on FillChildren/hw.IDRecorder errors. On the fallback path, storage/retention/prebuffer fields are filled via Get-VmsStorage, Get-VmsStorageRetention, Get-PlaybackInfo, and Get-VideoDeviceStatistics. Set IncludePlaybackInfo false for faster runs without MediaDatabaseBegin/End. PercentRecordedOneWeek stays null without the report cmdlet. Pass -ForceCameraCmdlet to skip the report."
   }
 }

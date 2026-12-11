@@ -10,6 +10,9 @@
     Get-VmsCamera (+ parent hardware / recording-server cmdlets) when the
     report cmdlet fails on older or incompatible XProtect builds
     (e.g. FillChildren / hw.IDRecorder error 4104) or returns no rows
+  - On the Get-VmsCamera path, enriches recording/storage/retention via
+    Get-VmsStorage, Get-VmsStorageRetention, Get-PlaybackInfo, and
+    Get-VideoDeviceStatistics (see Export.IncludePlaybackInfo / IncludeUsedSpace)
   - Reads hardware via Get-VmsHardware (+ optional settings for MAC/firmware)
   - MERGE/upserts rows with parameterized SqlClient commands
   - Optionally marks rows missing from this run as IsPresentInLastExport = 0
@@ -40,8 +43,13 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.3.1'
+$ScriptVersion = '1.3.2'
 $script:LoggedPropertySamples = New-Object System.Collections.Generic.List[string]
+$script:CameraUsedSpaceById = @{}
+$script:IncludePlaybackInfo = $true
+$script:IncludeUsedSpace = $true
+$script:PlaybackInfoAttempted = 0
+$script:PlaybackInfoSucceeded = 0
 
 Import-Module (Join-Path $PSScriptRoot 'MilestoneSql.psm1') -Force
 
@@ -64,8 +72,28 @@ function Assert-MilestonePSTools {
 function Test-IsBlankValue {
     param($Value)
     if ($null -eq $Value) { return $true }
+    # Keep $false / 0 — those are real values for BIT/INT columns.
+    if ($Value -is [bool] -or $Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [guid] -or $Value -is [datetime]) {
+        return $false
+    }
     if ($Value -is [string] -and $Value.Trim().Length -eq 0) { return $true }
     return $false
+}
+
+function Get-CameraClrProperty {
+    <#
+      Force CLR property read on ConfigurationItems (avoids empty PSObject note-property bags).
+    #>
+    param($Object, [string]$Name)
+    if ($null -eq $Object -or [string]::IsNullOrWhiteSpace($Name)) { return $null }
+    try {
+        $prop = $Object.GetType().GetProperty($Name)
+        if ($prop) {
+            return $prop.GetValue($Object, $null)
+        }
+    }
+    catch { }
+    return (Get-PropertyValue -Object $Object -Name $Name)
 }
 
 function Get-PropertyValue {
@@ -391,31 +419,24 @@ function New-CameraInventoryRow {
     }
 
     $streams = Get-CameraStreamSnapshot -Camera $Camera
-
-    # Storage / retention are best-effort and vary by SDK version.
-    $storageName = $null
-    $storagePath = $null
-    $expectedRetention = $null
-    try {
-        $storage = Get-FirstPropertyValue -Object $Camera -Names @('RecordingStorage', 'Storage', 'ArchiveStorage')
-        if ($storage) {
-            Write-SamplePropertyNames -Label 'Camera.RecordingStorage' -Object $storage
-            $storageName = Get-FirstPropertyValue -Object $storage -Names @('Name', 'DisplayName')
-            $storagePath = Get-FirstPropertyValue -Object $storage -Names @('Path', 'Directory', 'DiskPath')
-            $expectedRetention = Get-FirstPropertyValue -Object $storage -Names @('RetainDays', 'RetentionDays', 'Days')
-        }
-    }
-    catch { }
-
+    $recording = Get-CameraRecordingEnrichment -Camera $Camera
     $cameraId = Get-RowObjectGuid -Object $Camera -PropertyNames @('Id', 'CameraId')
+
+    $usedSpaceGb = $null
+    if ($cameraId -and $script:CameraUsedSpaceById.ContainsKey([string]$cameraId)) {
+        $usedSpaceGb = $script:CameraUsedSpaceById[[string]$cameraId]
+    }
+    if ($null -eq $usedSpaceGb) {
+        $usedSpaceGb = $recording.UsedSpaceInGB
+    }
 
     return [pscustomobject]@{
         Id                           = $cameraId
         Name                         = Get-FirstPropertyValue -Object $Camera -Names @('Name', 'DisplayName')
-        Channel                      = Get-PropertyValue -Object $Camera -Name 'Channel'
+        Channel                      = Get-CameraClrProperty -Object $Camera -Name 'Channel'
         Enabled                      = $enabled
         State                        = Get-FirstPropertyValue -Object $Camera -Names @('State', 'ItemState')
-        LastModified                 = Get-PropertyValue -Object $Camera -Name 'LastModified'
+        LastModified                 = Get-CameraClrProperty -Object $Camera -Name 'LastModified'
         IsStarted                    = $null
         IsMotionDetected             = $null
         IsRecording                  = $null
@@ -445,22 +466,241 @@ function New-CameraInventoryRow {
         ConfiguredRecordedResolution = $streams.ConfiguredRecordedResolution
         ConfiguredRecordedCodec      = $streams.ConfiguredRecordedCodec
         ConfiguredRecordedFPS        = $streams.ConfiguredRecordedFPS
-        RecordingEnabled             = Get-PropertyValue -Object $Camera -Name 'RecordingEnabled'
-        RecordKeyframesOnly          = Get-PropertyValue -Object $Camera -Name 'RecordKeyframesOnly'
-        PrebufferEnabled             = Get-PropertyValue -Object $Camera -Name 'PrebufferEnabled'
-        PrebufferSeconds             = Get-PropertyValue -Object $Camera -Name 'PrebufferSeconds'
-        RecordingStorageName         = $storageName
-        RecordingPath                = $storagePath
-        ExpectedRetentionDays        = $expectedRetention
-        PercentRecordedOneWeek       = $null
-        MediaDatabaseBegin           = $null
-        MediaDatabaseEnd             = $null
-        UsedSpaceInGB                = $null
-        ActualRetentionDays          = $null
-        MeetsRetentionPolicy         = $null
+        RecordingEnabled             = Get-CameraClrProperty -Object $Camera -Name 'RecordingEnabled'
+        RecordKeyframesOnly          = $recording.RecordKeyframesOnly
+        PrebufferEnabled             = $recording.PrebufferEnabled
+        PrebufferSeconds             = $recording.PrebufferSeconds
+        RecordingStorageName         = $recording.RecordingStorageName
+        RecordingPath                = $recording.RecordingPath
+        ExpectedRetentionDays        = $recording.ExpectedRetentionDays
+        PercentRecordedOneWeek       = $null  # report-only statistic; no stable non-report API
+        MediaDatabaseBegin           = $recording.MediaDatabaseBegin
+        MediaDatabaseEnd             = $recording.MediaDatabaseEnd
+        UsedSpaceInGB                = $usedSpaceGb
+        ActualRetentionDays          = $recording.ActualRetentionDays
+        MeetsRetentionPolicy         = $recording.MeetsRetentionPolicy
         MotionEnabled                = Get-FirstPropertyValue -Object $Camera -Names @('MotionEnabled', 'MotionDetectionEnabled')
         PrivacyMaskEnabled           = Get-FirstPropertyValue -Object $Camera -Names @('PrivacyMaskEnabled', 'PrivacyProtectionEnabled')
     }
+}
+
+function Get-CameraRecordingEnrichment {
+    <#
+      Populate report-equivalent recording/storage/retention fields without Get-VmsCameraReport.
+      Uses Camera CLR properties, Get-VmsStorage, Get-VmsStorageRetention, and optional Get-PlaybackInfo.
+    #>
+    param($Camera)
+
+    $result = [ordered]@{
+        RecordKeyframesOnly   = $null
+        PrebufferEnabled      = $null
+        PrebufferSeconds      = $null
+        RecordingStorageName  = $null
+        RecordingPath         = $null
+        ExpectedRetentionDays = $null
+        MediaDatabaseBegin    = $null
+        MediaDatabaseEnd      = $null
+        UsedSpaceInGB         = $null
+        ActualRetentionDays   = $null
+        MeetsRetentionPolicy  = $null
+    }
+    if ($null -eq $Camera) { return [pscustomobject]$result }
+
+    $result.RecordKeyframesOnly = Get-CameraClrProperty -Object $Camera -Name 'RecordKeyframesOnly'
+    $result.PrebufferEnabled = Get-CameraClrProperty -Object $Camera -Name 'PrebufferEnabled'
+    $result.PrebufferSeconds = Get-CameraClrProperty -Object $Camera -Name 'PrebufferSeconds'
+
+    $storage = $null
+    try {
+        # RecordingStorage is a Configuration API path string (Storage[guid]), not a nested object.
+        if (Get-Command Get-VmsStorage -ErrorAction SilentlyContinue) {
+            $storage = $Camera | Get-VmsStorage -ErrorAction Stop
+        }
+    }
+    catch {
+        try {
+            $storagePathValue = Get-CameraClrProperty -Object $Camera -Name 'RecordingStorage'
+            if (-not (Test-IsBlankValue $storagePathValue) -and (Get-Command Get-VmsStorage -ErrorAction SilentlyContinue)) {
+                $storage = Get-VmsStorage -ItemPath ([string]$storagePathValue) -ErrorAction Stop
+            }
+        }
+        catch { }
+    }
+
+    if ($storage) {
+        Write-SamplePropertyNames -Label 'Get-VmsStorage' -Object $storage
+        $result.RecordingStorageName = Get-FirstPropertyValue -Object $storage -Names @('Name', 'DisplayName')
+        $diskPath = Get-FirstPropertyValue -Object $storage -Names @('DiskPath', 'Path', 'Directory')
+        $storageId = Get-FirstPropertyValue -Object $storage -Names @('Id')
+        if (-not (Test-IsBlankValue $diskPath) -and -not (Test-IsBlankValue $storageId)) {
+            try {
+                $result.RecordingPath = [System.IO.Path]::Combine([string]$diskPath, [string]$storageId)
+            }
+            catch {
+                $result.RecordingPath = "{0}\{1}" -f $diskPath, $storageId
+            }
+        }
+        elseif (-not (Test-IsBlankValue $diskPath)) {
+            $result.RecordingPath = [string]$diskPath
+        }
+
+        try {
+            if (Get-Command Get-VmsStorageRetention -ErrorAction SilentlyContinue) {
+                $retention = $storage | Get-VmsStorageRetention -ErrorAction Stop
+                if ($retention -is [timespan]) {
+                    $result.ExpectedRetentionDays = [int][math]::Round($retention.TotalDays)
+                }
+                else {
+                    $result.ExpectedRetentionDays = Get-FirstPropertyValue -Object $retention -Names @('TotalDays', 'Days', 'RetainDays')
+                    if ($result.ExpectedRetentionDays -is [double] -or $result.ExpectedRetentionDays -is [decimal]) {
+                        $result.ExpectedRetentionDays = [int][math]::Round([double]$result.ExpectedRetentionDays)
+                    }
+                }
+            }
+        }
+        catch {
+            $retainMinutes = Get-FirstPropertyValue -Object $storage -Names @('RetainMinutes', 'RetentionMinutes')
+            if (-not (Test-IsBlankValue $retainMinutes)) {
+                try { $result.ExpectedRetentionDays = [int][math]::Round(([double]$retainMinutes) / 1440.0) } catch { }
+            }
+        }
+    }
+
+    if ($script:IncludePlaybackInfo -and (Get-Command Get-PlaybackInfo -ErrorAction SilentlyContinue)) {
+        $script:PlaybackInfoAttempted++
+        try {
+            # Prefer -Device (current parameter set); fall back to pipeline / deprecated -Camera.
+            $playback = $null
+            try {
+                $playback = Get-PlaybackInfo -Device $Camera -ErrorAction Stop
+            }
+            catch {
+                $playback = $Camera | Get-PlaybackInfo -ErrorAction Stop
+            }
+            Write-SamplePropertyNames -Label 'Get-PlaybackInfo' -Object $playback
+            $script:PlaybackInfoSucceeded++
+            $result.MediaDatabaseBegin = Get-FirstPropertyValue -Object $playback -Names @('Begin', 'MediaDatabaseBegin', 'OldestImageUtc')
+            $result.MediaDatabaseEnd = Get-FirstPropertyValue -Object $playback -Names @('End', 'MediaDatabaseEnd', 'LatestImageUtc')
+            if (-not (Test-IsBlankValue $result.MediaDatabaseBegin) -and -not (Test-IsBlankValue $result.MediaDatabaseEnd)) {
+                try {
+                    $result.ActualRetentionDays = [math]::Round(([datetime]$result.MediaDatabaseEnd - [datetime]$result.MediaDatabaseBegin).TotalDays, 2)
+                }
+                catch {
+                    try {
+                        $result.ActualRetentionDays = [math]::Round(((Get-Date).ToUniversalTime() - [datetime]$result.MediaDatabaseBegin).TotalDays, 2)
+                    }
+                    catch { }
+                }
+            }
+            elseif (-not (Test-IsBlankValue $result.MediaDatabaseBegin)) {
+                try {
+                    $result.ActualRetentionDays = [math]::Round(((Get-Date).ToUniversalTime() - [datetime]$result.MediaDatabaseBegin).TotalDays, 2)
+                }
+                catch { }
+            }
+            if (-not (Test-IsBlankValue $result.ExpectedRetentionDays) -and -not (Test-IsBlankValue $result.ActualRetentionDays)) {
+                $result.MeetsRetentionPolicy = [double]$result.ActualRetentionDays -ge ([double]$result.ExpectedRetentionDays * 0.95)
+            }
+        }
+        catch {
+            # Playback/recorder connectivity often fails; leave nulls.
+        }
+    }
+
+    return [pscustomobject]$result
+}
+
+function Initialize-CameraUsedSpaceCache {
+    param($RecordingServers)
+
+    $script:CameraUsedSpaceById = @{}
+    if (-not $script:IncludeUsedSpace) { return }
+
+    # Prefer the built-in Get-VideoDeviceStatistics cmdlet when present.
+    if (Get-Command Get-VideoDeviceStatistics -ErrorAction SilentlyContinue) {
+        try {
+            $rows = @()
+            if ($RecordingServers -and $RecordingServers.Count -gt 0) {
+                $ids = @()
+                foreach ($rs in $RecordingServers) {
+                    $rid = Get-RowObjectGuid -Object $rs -PropertyNames @('Id', 'RecorderId')
+                    if ($rid) { $ids += $rid }
+                }
+                if ($ids.Count -gt 0) {
+                    $rows = @(Get-VideoDeviceStatistics -RecordingServerId $ids -ErrorAction Stop)
+                }
+                else {
+                    $rows = @(Get-VideoDeviceStatistics -ErrorAction Stop)
+                }
+            }
+            else {
+                $rows = @(Get-VideoDeviceStatistics -ErrorAction Stop)
+            }
+            foreach ($row in $rows) {
+                $id = Get-RowObjectGuid -Object $row -PropertyNames @('DeviceId', 'CameraId', 'Id')
+                $bytes = Get-FirstPropertyValue -Object $row -Names @('UsedSpaceInBytes', 'UsedSpace')
+                if ($id -and -not (Test-IsBlankValue $bytes)) {
+                    $script:CameraUsedSpaceById[[string]$id] = [math]::Round(([double]$bytes) / 1GB, 3)
+                }
+            }
+            Write-ExportLog ("Used-space cache: {0} camera(s) via Get-VideoDeviceStatistics." -f $script:CameraUsedSpaceById.Count)
+            return
+        }
+        catch {
+            Write-ExportLog ("Get-VideoDeviceStatistics failed: {0}" -f $_.Exception.Message) -Level 'WARN'
+        }
+    }
+
+    # Fallback: RecorderStatusService2.GetVideoDeviceStatistics (same source as the docs example).
+    if (-not (Get-Command Get-RecorderStatusService2 -ErrorAction SilentlyContinue)) {
+        Write-ExportLog 'Used-space cache skipped (no Get-VideoDeviceStatistics / Get-RecorderStatusService2).' -Level 'WARN'
+        return
+    }
+
+    $recorders = @($RecordingServers)
+    if ($recorders.Count -eq 0) {
+        try { $recorders = @(Get-VmsRecordingServer -ErrorAction Stop) } catch { $recorders = @() }
+    }
+
+    foreach ($recorder in $recorders) {
+        $svc = $null
+        try {
+            $svc = $recorder | Get-RecorderStatusService2 -ErrorAction Stop
+            $token = $null
+            try { $token = Get-VmsToken -ErrorAction Stop } catch { }
+            $cameras = @($recorder | Get-VmsHardware -EnableFilter All -ErrorAction SilentlyContinue | Get-VmsCamera -EnableFilter All -ErrorAction SilentlyContinue)
+            $deviceIds = @()
+            foreach ($cam in $cameras) {
+                $id = Get-RowObjectGuid -Object $cam -PropertyNames @('Id', 'CameraId')
+                if ($id) { $deviceIds += $id }
+            }
+            if ($deviceIds.Count -eq 0) { continue }
+            $stats = $null
+            if ($null -ne $token) {
+                $stats = $svc.GetVideoDeviceStatistics($token, $deviceIds)
+            }
+            else {
+                $stats = $svc.GetVideoDeviceStatistics($deviceIds)
+            }
+            foreach ($stat in @($stats)) {
+                $id = Get-FirstPropertyValue -Object $stat -Names @('DeviceId', 'CameraId', 'Id')
+                $bytes = Get-FirstPropertyValue -Object $stat -Names @('UsedSpaceInBytes', 'UsedSpace')
+                $guid = Resolve-VmsGuid $id
+                if ($guid -and -not (Test-IsBlankValue $bytes)) {
+                    $script:CameraUsedSpaceById[[string]$guid] = [math]::Round(([double]$bytes) / 1GB, 3)
+                }
+            }
+        }
+        catch {
+            Write-ExportLog ("Used-space stats failed for recorder '{0}': {1}" -f $recorder.Name, $_.Exception.Message) -Level 'WARN'
+        }
+        finally {
+            if ($svc) {
+                try { $svc.Dispose() } catch { }
+            }
+        }
+    }
+    Write-ExportLog ("Used-space cache: {0} camera(s) via RecorderStatusService2." -f $script:CameraUsedSpaceById.Count)
 }
 
 function ConvertTo-NormalizedCameraRow {
@@ -583,6 +823,9 @@ function Import-CameraRowsFromVmsCamera {
     catch {
         Write-ExportLog ("Get-VmsRecordingServer failed ({0}); using flat Get-VmsCamera." -f $_.Exception.Message) -Level 'WARN'
     }
+
+    Initialize-CameraUsedSpaceCache -RecordingServers $recorders
+    Write-ExportLog ("Recording enrichment: IncludePlaybackInfo={0}, IncludeUsedSpace={1}" -f $script:IncludePlaybackInfo, $script:IncludeUsedSpace)
 
     foreach ($recorder in $recorders) {
         $hardwareList = @()
@@ -1062,6 +1305,19 @@ VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion, @Message);
     $includeRecordingStats = ($export -and $export.IncludeRecordingStats)
     $markMissing = if ($export -and $null -ne $export.MarkMissingAsAbsent) { [bool]$export.MarkMissingAsAbsent } else { $true }
 
+    # Fallback-path enrichment (when Get-VmsCameraReport is unavailable).
+    # IncludePlaybackInfo defaults ON — set false for faster runs without media begin/end.
+    # IncludeUsedSpace defaults ON — tries Get-VmsCameraStorageInfo / RecorderStatusService2.
+    if ($export -and $null -ne $export.IncludePlaybackInfo) {
+        $script:IncludePlaybackInfo = [bool]$export.IncludePlaybackInfo
+    }
+    elseif ($includeRetention) {
+        $script:IncludePlaybackInfo = $true
+    }
+    if ($export -and $null -ne $export.IncludeUsedSpace) {
+        $script:IncludeUsedSpace = [bool]$export.IncludeUsedSpace
+    }
+
     $script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
     $script:CameraInventorySource = 'none'
     Get-CameraInventoryRows `
@@ -1070,6 +1326,10 @@ VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion, @Message);
         -IncludeRecordingStats ([bool]$includeRecordingStats) `
         -ForceCameraCmdlet:$ForceCameraCmdlet `
         -CameraSource $CameraSource
+
+    if ($script:PlaybackInfoAttempted -gt 0) {
+        Write-ExportLog ("Get-PlaybackInfo: {0}/{1} succeeded." -f $script:PlaybackInfoSucceeded, $script:PlaybackInfoAttempted)
+    }
 
     foreach ($row in @($script:CameraInventoryRows.ToArray())) {
         if ($null -eq $row) { continue }
@@ -1101,7 +1361,10 @@ VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion, @Message);
 
         $mapKeys = @(
             'Channel', 'Enabled', 'HardwareName', 'HardwareId', 'Model', 'Address', 'MAC', 'Firmware',
-            'Driver', 'RecorderName', 'RecorderId', 'RecordingEnabled', 'PrebufferEnabled', 'PrebufferSeconds',
+            'Driver', 'RecorderName', 'RecorderId', 'RecordingEnabled', 'RecordKeyframesOnly',
+            'PrebufferEnabled', 'PrebufferSeconds', 'RecordingStorageName', 'RecordingPath',
+            'ExpectedRetentionDays', 'MediaDatabaseBegin', 'MediaDatabaseEnd', 'UsedSpaceInGB',
+            'ActualRetentionDays', 'MeetsRetentionPolicy',
             'ConfiguredLiveCodec', 'ConfiguredLiveResolution', 'ConfiguredLiveFPS'
         )
         $filled = @()
