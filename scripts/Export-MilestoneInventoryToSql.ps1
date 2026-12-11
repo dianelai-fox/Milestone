@@ -40,7 +40,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.3.0'
 
 Import-Module (Join-Path $PSScriptRoot 'MilestoneSql.psm1') -Force
 
@@ -679,8 +679,11 @@ WHEN NOT MATCHED THEN INSERT (
 
 # --- main ---
 $script:LogFile = $null
+$conn = $null
+$exportRunId = $null
 $root = Get-MilestoneRepoRoot
-$settings = Get-MilestoneSettings -Path $SettingsPath
+$resolvedSettingsPath = Get-MilestoneSettingsPath -Path $SettingsPath
+$settings = Get-MilestoneSettings -Path $resolvedSettingsPath
 $export = $settings.Export
 
 $logDirRelative = if ($export -and $export.LogDirectory) { [string]$export.LogDirectory } else { 'logs' }
@@ -692,193 +695,185 @@ $script:LogFile = Join-Path $logDir ("export-{0:yyyyMMdd-HHmmss}.log" -f (Get-Da
 
 Write-ExportLog "Milestone inventory export starting (script $ScriptVersion)"
 Write-ExportLog "Repo root: $root"
+Write-ExportLog "Settings path: $resolvedSettingsPath"
+Write-ExportLog ("Windows identity: {0}\{1}" -f $env:USERDOMAIN, $env:USERNAME)
 
 Assert-MilestonePSTools
 
 $connectionString = Get-MilestoneSqlConnectionString -Settings $settings
-$serverName = [string]$settings.SqlServer.Server
-$dbName = [string]$settings.SqlServer.Database
-Write-ExportLog "SQL target: $serverName / $dbName (reporting DB only)"
-
-if ($serverName -match '(?i)Surveillance|XProtect' -or $dbName -match '(?i)^Surveillance') {
-    throw "Refusing to write to suspected XProtect database '$serverName/$dbName'. Use MilestoneReports (or another dedicated reporting DB)."
-}
 
 if ($WhatIf) {
-    Write-ExportLog 'WhatIf: would initialize schema and export cameras/hardware.' -Level 'WHATIF'
+    Write-ExportLog 'WhatIf: would run SQL preflight, create ExportRun, then export cameras/hardware.' -Level 'WHATIF'
     return
 }
 
-Write-ExportLog 'Ensuring schema exists...'
-Initialize-MilestoneSchema -ConnectionString $connectionString
-
-if (-not $SkipConnect) {
-    $connectScript = Join-Path $PSScriptRoot 'Connect-MilestoneVms.ps1'
-    if ($ShowDialog) {
-        & $connectScript -SettingsPath $SettingsPath -ShowDialog
-    }
-    else {
-        & $connectScript -SettingsPath $SettingsPath
-    }
-}
-
-$enableFilter = if ($export -and $export.EnableFilter) { [string]$export.EnableFilter } else { 'All' }
-$includeRetention = ($export -and $export.IncludeRetentionInfo)
-$includeRecordingStats = ($export -and $export.IncludeRecordingStats)
-$markMissing = if ($export -and $null -ne $export.MarkMissingAsAbsent) { [bool]$export.MarkMissingAsAbsent } else { $true }
-
-$script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
-$script:CameraInventorySource = 'none'
-Get-CameraInventoryRows `
-    -EnableFilter $enableFilter `
-    -IncludeRetentionInfo ([bool]$includeRetention) `
-    -IncludeRecordingStats ([bool]$includeRecordingStats) `
-    -ForceCameraCmdlet:$ForceCameraCmdlet `
-    -CameraSource $CameraSource
-
-# Snapshot rows into a plain List (never pass nested collections into MERGE).
-$cameras = New-Object System.Collections.Generic.List[object]
-foreach ($row in @($script:CameraInventoryRows.ToArray())) {
-    if ($null -eq $row) { continue }
-    if (($row -is [System.Array] -or $row -is [System.Collections.IList]) -and -not ($row -is [string])) {
-        Write-ExportLog 'Removing nested collection entry from camera inventory.' -Level 'WARN'
-        foreach ($child in $row) {
-            if ($null -eq $child) { continue }
-            if (($child -is [System.Array] -or $child -is [System.Collections.IList]) -and -not ($child -is [string])) {
-                continue
-            }
-            [void]$cameras.Add($child)
-        }
-        continue
-    }
-    [void]$cameras.Add($row)
-}
-
-Write-ExportLog ("Cameras ready for MERGE: {0} (source={1})" -f $cameras.Count, $script:CameraInventorySource)
-if ($cameras.Count -gt 0) {
-    $sample = $cameras[0]
-    $sampleId = Get-RowObjectGuid -Object $sample -PropertyNames @('Id', 'CameraId')
-    Write-ExportLog ("Camera sample: Name='{0}' Id='{1}' Type={2}" -f `
-        (ConvertTo-SqlString (Get-PropertyValue $sample 'Name') 128), `
-        $sampleId, `
-        $sample.GetType().FullName)
-    if (-not $sampleId) {
-        Write-ExportLog 'WARNING: first camera row has no resolvable CameraId.' -Level 'WARN'
-    }
-}
-
-if ($cameras.Count -eq 0 -and -not $AllowEmptyCameraExport) {
-    throw @"
-No cameras were collected from Milestone (source=$($script:CameraInventorySource), EnableFilter=$enableFilter).
-Refusing to report success with an empty dbo.Camera export.
-Re-run with -ForceCameraCmdlet or -CameraSource Camera, or pass -AllowEmptyCameraExport if zero cameras is expected.
-"@
-}
-
-Write-ExportLog "Collecting hardware (Get-VmsHardware, EnableFilter=$enableFilter)..."
-$hardwareItems = @(Get-VmsHardware -EnableFilter $enableFilter)
-$hardwareRows = foreach ($hw in $hardwareItems) {
-    $mac = $null
-    $firmware = $null
-    try {
-        $hwSettings = $hw | Get-HardwareSetting -ErrorAction Stop
-        $mac = Get-PropertyValue $hwSettings 'MACAddress'
-        if (-not $mac) { $mac = Get-PropertyValue $hwSettings 'MacAddress' }
-        $firmware = Get-PropertyValue $hwSettings 'Firmware'
-        if (-not $firmware) { $firmware = Get-PropertyValue $hwSettings 'FirmwareVersion' }
-    }
-    catch {
-        # Settings may be unavailable for some drivers; continue with core properties.
-    }
-
-    $parentName = $null
-    $parentId = $null
-    try {
-        $parent = $hw | Get-VmsParentItem -ErrorAction Stop
-        $parentName = Get-PropertyValue $parent 'Name'
-        $parentId = Get-PropertyValue $parent 'Id'
-    }
-    catch {
-        # Parent recording server lookup is best-effort.
-    }
-
-    [pscustomobject]@{
-        Id                   = Get-RowObjectGuid -Object $hw -PropertyNames @('Id', 'HardwareId')
-        Name                 = $hw.Name
-        Description          = Get-PropertyValue $hw 'Description'
-        Enabled              = Get-PropertyValue $hw 'Enabled'
-        Address              = Get-PropertyValue $hw 'Address'
-        Model                = Get-PropertyValue $hw 'Model'
-        Username             = Get-PropertyValue $hw 'Username'
-        MACAddress           = $mac
-        Firmware             = $firmware
-        DriverNumber         = Get-PropertyValue $hw 'DriverNumber'
-        DriverName           = Get-PropertyValue $hw 'DriverName'
-        RecordingServerName  = $parentName
-        RecordingServerId    = Resolve-VmsGuid $parentId
-    }
-}
-Write-ExportLog ("Hardware returned: {0}" -f @($hardwareRows).Count)
+# 1) SQL preflight BEFORE any VMS work — proves Server/Database/auth/schema.
+$conn = Test-MilestoneSqlPreflight `
+    -ConnectionString $connectionString `
+    -Settings $settings `
+    -SettingsPath $resolvedSettingsPath `
+    -Log { param($Message, $Level) Write-ExportLog -Message $Message -Level $(if ($Level) { $Level } else { 'INFO' }) }
 
 $seenUtc = (Get-Date).ToUniversalTime()
-$conn = New-MilestoneSqlConnection -ConnectionString $connectionString
-$exportRunId = $null
 $cameraUpserts = 0
 $cameraSkipped = 0
 $hardwareUpserts = 0
 $hardwareSkipped = 0
 $camerasAbsent = 0
 $hardwareAbsent = 0
+$cameras = New-Object System.Collections.Generic.List[object]
+$hardwareRows = @()
+$script:CameraInventorySource = 'none'
 
 try {
+    # 2) Create ExportRun immediately so failures still leave an audit row.
     $exportRunId = [long](Invoke-MilestoneSqlScalar -Connection $conn -CommandText @'
-INSERT INTO dbo.ExportRun (StartedUtc, Status, HostName, ScriptVersion)
+INSERT INTO dbo.ExportRun (StartedUtc, Status, HostName, ScriptVersion, Message)
 OUTPUT INSERTED.ExportRunId
-VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion);
+VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion, @Message);
 '@ -Parameters @{
         '@StartedUtc'    = $seenUtc
         '@Status'        = 'Running'
         '@HostName'      = $env:COMPUTERNAME
         '@ScriptVersion' = $ScriptVersion
+        '@Message'       = "Preflight OK; starting VMS collect. Settings=$resolvedSettingsPath"
     })
+    Write-ExportLog "ExportRunId=$exportRunId (created before VMS collect)"
 
-    Write-ExportLog "ExportRunId=$exportRunId"
+    # 3) VMS connect + inventory collect
+    if (-not $SkipConnect) {
+        $connectScript = Join-Path $PSScriptRoot 'Connect-MilestoneVms.ps1'
+        if ($ShowDialog) {
+            & $connectScript -SettingsPath $resolvedSettingsPath -ShowDialog
+        }
+        else {
+            & $connectScript -SettingsPath $resolvedSettingsPath
+        }
+    }
 
+    $enableFilter = if ($export -and $export.EnableFilter) { [string]$export.EnableFilter } else { 'All' }
+    $includeRetention = ($export -and $export.IncludeRetentionInfo)
+    $includeRecordingStats = ($export -and $export.IncludeRecordingStats)
+    $markMissing = if ($export -and $null -ne $export.MarkMissingAsAbsent) { [bool]$export.MarkMissingAsAbsent } else { $true }
+
+    $script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
+    $script:CameraInventorySource = 'none'
+    Get-CameraInventoryRows `
+        -EnableFilter $enableFilter `
+        -IncludeRetentionInfo ([bool]$includeRetention) `
+        -IncludeRecordingStats ([bool]$includeRecordingStats) `
+        -ForceCameraCmdlet:$ForceCameraCmdlet `
+        -CameraSource $CameraSource
+
+    foreach ($row in @($script:CameraInventoryRows.ToArray())) {
+        if ($null -eq $row) { continue }
+        if (($row -is [System.Array] -or $row -is [System.Collections.IList]) -and -not ($row -is [string])) {
+            Write-ExportLog 'Removing nested collection entry from camera inventory.' -Level 'WARN'
+            foreach ($child in $row) {
+                if ($null -eq $child) { continue }
+                if (($child -is [System.Array] -or $child -is [System.Collections.IList]) -and -not ($child -is [string])) {
+                    continue
+                }
+                [void]$cameras.Add($child)
+            }
+            continue
+        }
+        [void]$cameras.Add($row)
+    }
+
+    Write-ExportLog ("Cameras ready for MERGE: {0} (source={1})" -f $cameras.Count, $script:CameraInventorySource)
+    if ($cameras.Count -gt 0) {
+        $sample = $cameras[0]
+        $sampleId = Get-RowObjectGuid -Object $sample -PropertyNames @('Id', 'CameraId')
+        Write-ExportLog ("Camera sample: Name='{0}' Id='{1}' Type={2}" -f `
+            (ConvertTo-SqlString (Get-PropertyValue $sample 'Name') 128), `
+            $sampleId, `
+            $sample.GetType().FullName)
+        if (-not $sampleId) {
+            Write-ExportLog 'WARNING: first camera row has no resolvable CameraId.' -Level 'WARN'
+        }
+    }
+
+    if ($cameras.Count -eq 0 -and -not $AllowEmptyCameraExport) {
+        throw @"
+No cameras were collected from Milestone (source=$($script:CameraInventorySource), EnableFilter=$enableFilter).
+ExportRunId=$exportRunId was written with Status=Failed.
+Re-run with -ForceCameraCmdlet or -CameraSource Camera, or pass -AllowEmptyCameraExport if zero cameras is expected.
+"@
+    }
+
+    Write-ExportLog "Collecting hardware (Get-VmsHardware, EnableFilter=$enableFilter)..."
+    $hardwareItems = @(Get-VmsHardware -EnableFilter $enableFilter)
+    $hardwareRows = @(foreach ($hw in $hardwareItems) {
+        $mac = $null
+        $firmware = $null
+        try {
+            $hwSettings = $hw | Get-HardwareSetting -ErrorAction Stop
+            $mac = Get-PropertyValue $hwSettings 'MACAddress'
+            if (-not $mac) { $mac = Get-PropertyValue $hwSettings 'MacAddress' }
+            $firmware = Get-PropertyValue $hwSettings 'Firmware'
+            if (-not $firmware) { $firmware = Get-PropertyValue $hwSettings 'FirmwareVersion' }
+        }
+        catch { }
+
+        $parentName = $null
+        $parentId = $null
+        try {
+            $parent = $hw | Get-VmsParentItem -ErrorAction Stop
+            $parentName = Get-PropertyValue $parent 'Name'
+            $parentId = Get-PropertyValue $parent 'Id'
+        }
+        catch { }
+
+        [pscustomobject]@{
+            Id                   = Get-RowObjectGuid -Object $hw -PropertyNames @('Id', 'HardwareId')
+            Name                 = $hw.Name
+            Description          = Get-PropertyValue $hw 'Description'
+            Enabled              = Get-PropertyValue $hw 'Enabled'
+            Address              = Get-PropertyValue $hw 'Address'
+            Model                = Get-PropertyValue $hw 'Model'
+            Username             = Get-PropertyValue $hw 'Username'
+            MACAddress           = $mac
+            Firmware             = $firmware
+            DriverNumber         = Get-PropertyValue $hw 'DriverNumber'
+            DriverName           = Get-PropertyValue $hw 'DriverName'
+            RecordingServerName  = $parentName
+            RecordingServerId    = Resolve-VmsGuid $parentId
+        }
+    })
+    Write-ExportLog ("Hardware returned: {0}" -f $hardwareRows.Count)
+
+    # 4) MERGE inventory
     $tx = $conn.BeginTransaction()
     try {
         foreach ($cam in $cameras) {
             $merged = [int](Merge-CameraRow -Connection $conn -Transaction $tx -Row $cam -ExportRunId $exportRunId -SeenUtc $seenUtc)
-            if ($merged -gt 0) {
-                $cameraUpserts += $merged
-            }
-            else {
-                $cameraSkipped++
-            }
+            if ($merged -gt 0) { $cameraUpserts += $merged } else { $cameraSkipped++ }
         }
 
         foreach ($hw in $hardwareRows) {
             $merged = [int](Merge-HardwareRow -Connection $conn -Transaction $tx -Row $hw -ExportRunId $exportRunId -SeenUtc $seenUtc)
-            if ($merged -gt 0) {
-                $hardwareUpserts += $merged
-            }
-            else {
-                $hardwareSkipped++
-            }
+            if ($merged -gt 0) { $hardwareUpserts += $merged } else { $hardwareSkipped++ }
         }
 
         if ($cameras.Count -gt 0 -and $cameraUpserts -eq 0) {
             throw @"
 Collected $($cameras.Count) camera object(s) from $($script:CameraInventorySource) but MERGE wrote 0 dbo.Camera rows (skipped=$cameraSkipped).
-Likely CameraId mapping failure. Confirm script version is $ScriptVersion and inspect the camera sample log line.
+Likely CameraId mapping failure. Confirm script version is $ScriptVersion.
 "@
         }
 
         $dbCameraCountForRun = [int](Invoke-MilestoneSqlScalar -Connection $conn -Transaction $tx -CommandText @'
 SELECT COUNT(*) FROM dbo.Camera WHERE LastExportRunId = @ExportRunId;
 '@ -Parameters @{ '@ExportRunId' = $exportRunId })
+        $dbHardwareCountForRun = [int](Invoke-MilestoneSqlScalar -Connection $conn -Transaction $tx -CommandText @'
+SELECT COUNT(*) FROM dbo.Hardware WHERE LastExportRunId = @ExportRunId;
+'@ -Parameters @{ '@ExportRunId' = $exportRunId })
         $dbCameraTotal = [int](Invoke-MilestoneSqlScalar -Connection $conn -Transaction $tx -CommandText 'SELECT COUNT(*) FROM dbo.Camera;')
+        $dbHardwareTotal = [int](Invoke-MilestoneSqlScalar -Connection $conn -Transaction $tx -CommandText 'SELECT COUNT(*) FROM dbo.Hardware;')
         $dbNameCheck = [string](Invoke-MilestoneSqlScalar -Connection $conn -Transaction $tx -CommandText 'SELECT DB_NAME();')
-        Write-ExportLog ("SQL verify: DB={0}; dbo.Camera rows for this run={1}; dbo.Camera total={2}" -f $dbNameCheck, $dbCameraCountForRun, $dbCameraTotal)
+        Write-ExportLog ("SQL verify: DB={0}; Camera(this run)={1}/total={2}; Hardware(this run)={3}/total={4}" -f `
+            $dbNameCheck, $dbCameraCountForRun, $dbCameraTotal, $dbHardwareCountForRun, $dbHardwareTotal)
 
         if (-not $AllowEmptyCameraExport) {
             if ($cameraUpserts -eq 0 -or $dbCameraCountForRun -eq 0) {
@@ -886,7 +881,6 @@ SELECT COUNT(*) FROM dbo.Camera WHERE LastExportRunId = @ExportRunId;
 Camera export verification failed (script $ScriptVersion).
 Collected=$($cameras.Count); MERGE upserts=$cameraUpserts; skipped=$cameraSkipped;
 SQL dbo.Camera rows with LastExportRunId=$exportRunId => $dbCameraCountForRun (DB=$dbNameCheck).
-Refusing Succeeded status. Re-run with -ForceCameraCmdlet and share the export log + ExportRun row.
 "@
             }
         }
@@ -912,9 +906,7 @@ WHERE LastExportRunId <> @ExportRunId OR LastExportRunId IS NULL;
         throw
     }
 
-    $finalStatus = 'Succeeded'
-    $finalMessage = "Cameras=$($cameras.Count); CameraSource=$($script:CameraInventorySource); CameraSkipped=$cameraSkipped; Hardware=$(@($hardwareRows).Count); HardwareSkipped=$hardwareSkipped; CameraRowsInDbForRun verified"
-
+    $finalMessage = "Cameras=$($cameras.Count); CameraSource=$($script:CameraInventorySource); CameraSkipped=$cameraSkipped; Hardware=$($hardwareRows.Count); HardwareSkipped=$hardwareSkipped; verified in DB"
     [void](Invoke-MilestoneSqlNonQuery -Connection $conn -CommandText @'
 UPDATE dbo.ExportRun
 SET CompletedUtc = @CompletedUtc,
@@ -927,7 +919,7 @@ SET CompletedUtc = @CompletedUtc,
 WHERE ExportRunId = @ExportRunId;
 '@ -Parameters @{
         '@CompletedUtc'           = (Get-Date).ToUniversalTime()
-        '@Status'                 = $finalStatus
+        '@Status'                 = 'Succeeded'
         '@CameraRowsUpserted'     = $cameraUpserts
         '@HardwareRowsUpserted'   = $hardwareUpserts
         '@CamerasMarkedAbsent'    = $camerasAbsent
@@ -936,35 +928,42 @@ WHERE ExportRunId = @ExportRunId;
         '@ExportRunId'            = $exportRunId
     })
 
-    Write-ExportLog "Succeeded. Camera MERGE statements=$cameraUpserts (skipped=$cameraSkipped); Hardware MERGE statements=$hardwareUpserts (skipped=$hardwareSkipped); CamerasMarkedAbsent=$camerasAbsent; HardwareMarkedAbsent=$hardwareAbsent"
+    Write-ExportLog "Succeeded. Camera MERGE=$cameraUpserts (skipped=$cameraSkipped); Hardware MERGE=$hardwareUpserts (skipped=$hardwareSkipped)"
 }
 catch {
     Write-ExportLog ("FAILED: {0}" -f $_.Exception.Message) -Level 'ERROR'
-    if ($conn.State -eq 'Open' -and $exportRunId) {
+    if ($conn -and $conn.State -eq 'Open' -and $exportRunId) {
         try {
             [void](Invoke-MilestoneSqlNonQuery -Connection $conn -CommandText @'
 UPDATE dbo.ExportRun
 SET CompletedUtc = @CompletedUtc,
     Status = @Status,
+    CameraRowsUpserted = @CameraRowsUpserted,
+    HardwareRowsUpserted = @HardwareRowsUpserted,
     Message = @Message
 WHERE ExportRunId = @ExportRunId;
 '@ -Parameters @{
-                '@CompletedUtc' = (Get-Date).ToUniversalTime()
-                '@Status'       = 'Failed'
-                '@Message'      = (ConvertTo-SqlString $_.Exception.Message 2000)
-                '@ExportRunId'  = $exportRunId
+                '@CompletedUtc'         = (Get-Date).ToUniversalTime()
+                '@Status'               = 'Failed'
+                '@CameraRowsUpserted'   = $cameraUpserts
+                '@HardwareRowsUpserted' = $hardwareUpserts
+                '@Message'              = (ConvertTo-SqlString $_.Exception.Message 2000)
+                '@ExportRunId'          = $exportRunId
             })
+            Write-ExportLog "ExportRunId=$exportRunId marked Failed in SQL."
         }
         catch {
             Write-ExportLog ("Could not update ExportRun failure row: {0}" -f $_.Exception.Message) -Level 'ERROR'
         }
     }
+    elseif (-not $exportRunId) {
+        Write-ExportLog 'No ExportRun row was created — failure happened during/before SQL preflight. Fix SQL connectivity/settings first.' -Level 'ERROR'
+    }
     throw
 }
 finally {
     if ($conn) {
-        $conn.Close()
-        $conn.Dispose()
+        try { $conn.Close(); $conn.Dispose() } catch { }
     }
 }
 

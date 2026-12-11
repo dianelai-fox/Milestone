@@ -101,13 +101,14 @@ Fallback rows still populate identity, enablement, hardware, and recorder fields
 .\Export-MilestoneInventoryToSql.ps1 -ShowDialog -ForceCameraCmdlet
 ```
 
-Script **v1.2.0+** refuses `Succeeded` unless `dbo.Camera` rows for the run are verified in SQL (unless `-AllowEmptyCameraExport`). Prefer:
+Script **v1.3.0+** runs a SQL preflight (connect + create/verify tables) and inserts `dbo.ExportRun` **before** VMS collection, so failures still leave an audit row. Prefer:
 
 ```powershell
+.\Test-MilestoneSqlConnection.ps1
 .\Export-MilestoneInventoryToSql.ps1 -ShowDialog -CameraSource Camera
 ```
 
-Confirm the log shows `script 1.2.0`, `Cameras ready for MERGE: N` with N &gt; 0, and `SQL verify: ... dbo.Camera rows for this run=` &gt; 0.
+Confirm the log shows `script 1.3.0`, `SQL preflight: PASSED`, `ExportRunId=… (created before VMS collect)`, then camera/hardware MERGE counts.
 
 Rows not seen in the latest successful collection are marked `IsPresentInLastExport = 0` (configurable via `Export.MarkMissingAsAbsent`). They are **not** hard-deleted.
 

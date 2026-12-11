@@ -12,7 +12,7 @@ function Get-MilestoneRepoRoot {
     return (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 }
 
-function Get-MilestoneSettings {
+function Get-MilestoneSettingsPath {
     [CmdletBinding()]
     param(
         [string]$Path
@@ -22,9 +22,19 @@ function Get-MilestoneSettings {
     if (-not $Path) {
         $Path = Join-Path $root 'config\settings.json'
     }
+    return [System.IO.Path]::GetFullPath($Path)
+}
+
+function Get-MilestoneSettings {
+    [CmdletBinding()]
+    param(
+        [string]$Path
+    )
+
+    $Path = Get-MilestoneSettingsPath -Path $Path
 
     if (-not (Test-Path -LiteralPath $Path)) {
-        $example = Join-Path $root 'config\settings.example.json'
+        $example = Join-Path (Get-MilestoneRepoRoot) 'config\settings.example.json'
         throw @"
 Settings file not found: $Path
 
@@ -244,6 +254,138 @@ function Initialize-MilestoneSchema {
     }
 }
 
+function Get-MilestoneSqlSettingsSummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        $Settings,
+        [string]$SettingsPath
+    )
+
+    $sql = $Settings.SqlServer
+    $integrated = $true
+    if ($null -ne $sql.IntegratedSecurity) {
+        $integrated = [bool]$sql.IntegratedSecurity
+    }
+
+    return [pscustomobject]@{
+        SettingsPath        = $SettingsPath
+        Server              = [string]$sql.Server
+        Database            = [string]$sql.Database
+        IntegratedSecurity  = $integrated
+        Username            = if ($sql.Username) { [string]$sql.Username } else { $null }
+        Encrypt             = if ($null -ne $sql.Encrypt) { [bool]$sql.Encrypt } else { $true }
+        TrustServerCertificate = if ($null -ne $sql.TrustServerCertificate) { [bool]$sql.TrustServerCertificate } else { $null }
+        ConnectionTimeoutSeconds = if ($sql.ConnectionTimeoutSeconds) { [int]$sql.ConnectionTimeoutSeconds } else { 30 }
+    }
+}
+
+function Test-MilestoneSqlPreflight {
+    <#
+      Verify SQL connectivity, apply schema if needed, and confirm inventory tables exist.
+      Returns an open SqlConnection on success (caller must dispose).
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$ConnectionString,
+        [Parameter(Mandatory)]
+        $Settings,
+        [string]$SettingsPath,
+        [string]$SchemaPath,
+        [scriptblock]$Log = { param($Message, $Level) Write-Host $Message }
+    )
+
+    $summary = Get-MilestoneSqlSettingsSummary -Settings $Settings -SettingsPath $SettingsPath
+    & $Log ("SQL preflight: settings file = {0}" -f $(if ($summary.SettingsPath) { $summary.SettingsPath } else { '(default config\\settings.json)' }))
+    & $Log ("SQL preflight: Server={0}; Database={1}; IntegratedSecurity={2}; Encrypt={3}; TrustServerCertificate={4}; Timeout={5}s" -f `
+        $summary.Server, $summary.Database, $summary.IntegratedSecurity, $summary.Encrypt, $summary.TrustServerCertificate, $summary.ConnectionTimeoutSeconds)
+    if (-not $summary.IntegratedSecurity -and $summary.Username) {
+        & $Log ("SQL preflight: SQL auth Username={0} (password from Credential Manager, not logged)" -f $summary.Username)
+    }
+
+    if ($summary.Server -match '(?i)Surveillance|XProtect' -or $summary.Database -match '(?i)^Surveillance') {
+        throw "Refusing to write to suspected XProtect database '$($summary.Server)/$($summary.Database)'."
+    }
+
+    & $Log 'SQL preflight: opening connection...'
+    $probe = $null
+    try {
+        $probe = New-MilestoneSqlConnection -ConnectionString $ConnectionString
+        $dbName = [string](Invoke-MilestoneSqlScalar -Connection $probe -CommandText 'SELECT DB_NAME();')
+        $serverName = [string](Invoke-MilestoneSqlScalar -Connection $probe -CommandText 'SELECT @@SERVERNAME;')
+        $loginName = [string](Invoke-MilestoneSqlScalar -Connection $probe -CommandText 'SELECT SUSER_SNAME();')
+        & $Log ("SQL preflight: connected. @@SERVERNAME={0}; DB_NAME()={1}; SUSER_SNAME()={2}" -f $serverName, $dbName, $loginName)
+
+        if ($dbName -ne $summary.Database) {
+            throw "Connected database DB_NAME()='$dbName' does not match settings Database='$($summary.Database)'."
+        }
+    }
+    catch {
+        if ($probe) {
+            try { $probe.Close(); $probe.Dispose() } catch { }
+        }
+        throw @"
+SQL preflight FAILED to connect to $($summary.Server) / $($summary.Database).
+Windows account: $env:USERDOMAIN\$env:USERNAME
+Error: $($_.Exception.Message)
+
+Checks:
+  1) config\settings.json SqlServer.Server / Database are correct
+  2) host reachable (Test-NetConnection $($summary.Server) -Port 1433)
+  3) Windows auth login exists on SQL with rights to MilestoneReports
+  4) if Encrypt issues: set Encrypt=true and TrustServerCertificate=true in settings.json
+"@
+    }
+    finally {
+        if ($probe) {
+            try { $probe.Close(); $probe.Dispose() } catch { }
+        }
+    }
+
+    & $Log 'SQL preflight: ensuring schema (ExportRun/Camera/Hardware)...'
+    try {
+        Initialize-MilestoneSchema -ConnectionString $ConnectionString -SchemaPath $SchemaPath
+    }
+    catch {
+        throw @"
+SQL preflight FAILED while creating/verifying schema on $($summary.Server) / $($summary.Database).
+Error: $($_.Exception.Message)
+Ensure the login can CREATE TABLE in MilestoneReports (db_owner or ddl admin).
+"@
+    }
+
+    $conn = New-MilestoneSqlConnection -ConnectionString $ConnectionString
+    try {
+        $required = @('ExportRun', 'Camera', 'Hardware')
+        foreach ($table in $required) {
+            $exists = [int](Invoke-MilestoneSqlScalar -Connection $conn -CommandText @'
+SELECT CASE WHEN OBJECT_ID(N'dbo.' + @TableName, 'U') IS NULL THEN 0 ELSE 1 END;
+'@ -Parameters @{ '@TableName' = $table })
+            # Some servers disallow OBJECT_ID concatenation via parameter; use catalog view.
+            if ($exists -ne 1) {
+                $exists = [int](Invoke-MilestoneSqlScalar -Connection $conn -CommandText @'
+SELECT COUNT(*) FROM sys.tables t
+INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+WHERE s.name = N'dbo' AND t.name = @TableName;
+'@ -Parameters @{ '@TableName' = $table })
+            }
+            if ($exists -lt 1) {
+                throw "SQL preflight: table dbo.$table is missing in database '$($summary.Database)' after schema apply."
+            }
+            $count = [int](Invoke-MilestoneSqlScalar -Connection $conn -CommandText ("SELECT COUNT_BIG(*) FROM dbo.[{0}];" -f $table))
+            & $Log ("SQL preflight: dbo.{0} exists (current rows={1})" -f $table, $count)
+        }
+
+        & $Log 'SQL preflight: PASSED'
+        return $conn
+    }
+    catch {
+        try { $conn.Close(); $conn.Dispose() } catch { }
+        throw
+    }
+}
+
 function ConvertTo-SqlBit {
     param($Value)
     if ($null -eq $Value -or $Value -eq '') { return $null }
@@ -306,12 +448,15 @@ function ConvertTo-SqlString {
 
 Export-ModuleMember -Function @(
     'Get-MilestoneRepoRoot',
+    'Get-MilestoneSettingsPath',
     'Get-MilestoneSettings',
     'Get-MilestoneSqlConnectionString',
+    'Get-MilestoneSqlSettingsSummary',
     'New-MilestoneSqlConnection',
     'Invoke-MilestoneSqlNonQuery',
     'Invoke-MilestoneSqlScalar',
     'Initialize-MilestoneSchema',
+    'Test-MilestoneSqlPreflight',
     'ConvertTo-SqlBit',
     'ConvertTo-SqlDateTime',
     'ConvertTo-SqlGuid',
