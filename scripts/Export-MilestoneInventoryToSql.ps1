@@ -15,6 +15,8 @@
     Get-VideoDeviceStatistics (see Export.IncludePlaybackInfo / IncludeUsedSpace)
   - Stream settings via Get-VmsCameraStream (not deprecated Get-Stream /
     Get-CameraSetting); RecordingStorage resolved as a Storage[guid] path string
+  - Live status (IsStarted…StatusTime) via Get-VmsDeviceStatus when the report
+    cmdlet is unavailable (see Export.IncludeDeviceStatus)
   - Reads hardware via Get-VmsHardware (+ optional settings for MAC/firmware)
   - MERGE/upserts rows with parameterized SqlClient commands
   - Optionally marks rows missing from this run as IsPresentInLastExport = 0
@@ -45,11 +47,13 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.3.4'
+$ScriptVersion = '1.3.5'
 $script:LoggedPropertySamples = New-Object System.Collections.Generic.List[string]
 $script:CameraUsedSpaceById = @{}
+$script:CameraDeviceStatusById = @{}
 $script:IncludePlaybackInfo = $true
 $script:IncludeUsedSpace = $true
+$script:IncludeDeviceStatus = $true
 $script:PlaybackInfoAttempted = 0
 $script:PlaybackInfoSucceeded = 0
 
@@ -548,6 +552,11 @@ function New-CameraInventoryRow {
         $usedSpaceGb = $recording.UsedSpaceInGB
     }
 
+    $liveStatus = $null
+    if ($cameraId -and $script:CameraDeviceStatusById.ContainsKey([string]$cameraId)) {
+        $liveStatus = $script:CameraDeviceStatusById[[string]$cameraId]
+    }
+
     return [pscustomobject]@{
         Id                           = $cameraId
         Name                         = Get-FirstPropertyValue -Object $Camera -Names @('Name', 'DisplayName')
@@ -555,13 +564,13 @@ function New-CameraInventoryRow {
         Enabled                      = $enabled
         State                        = Get-FirstPropertyValue -Object $Camera -Names @('State', 'ItemState')
         LastModified                 = Get-CameraClrProperty -Object $Camera -Name 'LastModified'
-        IsStarted                    = $null
-        IsMotionDetected             = $null
-        IsRecording                  = $null
-        IsInOverflow                 = $null
-        ErrorNotLicensed             = $null
-        ErrorNoConnection            = $null
-        StatusTime                   = $null
+        IsStarted                    = $(if ($liveStatus) { $liveStatus.IsStarted } else { $null })
+        IsMotionDetected             = $(if ($liveStatus) { $liveStatus.IsMotionDetected } else { $null })
+        IsRecording                  = $(if ($liveStatus) { $liveStatus.IsRecording } else { $null })
+        IsInOverflow                 = $(if ($liveStatus) { $liveStatus.IsInOverflow } else { $null })
+        ErrorNotLicensed             = $(if ($liveStatus) { $liveStatus.ErrorNotLicensed } else { $null })
+        ErrorNoConnection            = $(if ($liveStatus) { $liveStatus.ErrorNoConnection } else { $null })
+        StatusTime                   = $(if ($liveStatus) { $liveStatus.StatusTime } else { $null })
         GpsCoordinates               = $gps
         HardwareName                 = Get-FirstPropertyValue -Object $Hardware -Names @('Name', 'DisplayName')
         HardwareId                   = Get-RowObjectGuid -Object $Hardware -PropertyNames @('Id', 'HardwareId')
@@ -754,6 +763,64 @@ function Get-CameraRecordingEnrichment {
     }
 
     return [pscustomobject]$result
+}
+
+function Initialize-CameraDeviceStatusCache {
+    <#
+      Live status fields from Get-VmsCameraReport (IsStarted…StatusTime) come from
+      RecorderStatusService2.GetCurrentDeviceStatus. Get-VmsDeviceStatus is the
+      MilestonePSTools wrapper — works without the report cmdlet.
+    #>
+    param($RecordingServers)
+
+    $script:CameraDeviceStatusById = @{}
+    if (-not $script:IncludeDeviceStatus) { return }
+
+    if (-not (Get-Command Get-VmsDeviceStatus -ErrorAction SilentlyContinue)) {
+        Write-ExportLog 'Device-status cache skipped (Get-VmsDeviceStatus not available).' -Level 'WARN'
+        return
+    }
+
+    try {
+        $rows = @()
+        if ($RecordingServers -and $RecordingServers.Count -gt 0) {
+            $rows = @($RecordingServers | Get-VmsDeviceStatus -DeviceType Camera -ErrorAction Stop)
+        }
+        else {
+            $rows = @(Get-VmsDeviceStatus -DeviceType Camera -ErrorAction Stop)
+        }
+
+        if ($rows.Count -gt 0) {
+            Write-SamplePropertyNames -Label 'Get-VmsDeviceStatus' -Object $rows[0]
+        }
+
+        $skippedEmptyId = 0
+        foreach ($row in $rows) {
+            $id = Get-RowObjectGuid -Object $row -PropertyNames @('DeviceId', 'CameraId', 'Id')
+            if (-not $id -or $id -eq [guid]::Empty) {
+                $skippedEmptyId++
+                continue
+            }
+
+            $status = [pscustomobject]@{
+                IsStarted         = Get-FirstPropertyValue -Object $row -Names @('Started', 'IsStarted')
+                IsMotionDetected  = Get-FirstPropertyValue -Object $row -Names @('Motion', 'IsMotionDetected', 'MotionDetected')
+                IsRecording       = Get-FirstPropertyValue -Object $row -Names @('Recording', 'IsRecording')
+                IsInOverflow      = Get-FirstPropertyValue -Object $row -Names @('ErrorOverflow', 'IsInOverflow', 'Overflow')
+                ErrorNotLicensed  = Get-FirstPropertyValue -Object $row -Names @('ErrorNotLicensed', 'NotLicensed')
+                ErrorNoConnection = Get-FirstPropertyValue -Object $row -Names @('ErrorNoConnection', 'NoConnection')
+                StatusTime        = Get-FirstPropertyValue -Object $row -Names @('Time', 'StatusTime', 'Timestamp')
+            }
+            $script:CameraDeviceStatusById[[string]$id] = $status
+        }
+
+        Write-ExportLog ("Device-status cache: {0} camera(s) via Get-VmsDeviceStatus{1}." -f `
+            $script:CameraDeviceStatusById.Count, `
+            $(if ($skippedEmptyId -gt 0) { " ($skippedEmptyId empty DeviceId skipped)" } else { '' }))
+    }
+    catch {
+        Write-ExportLog ("Get-VmsDeviceStatus failed (recorders may be unreachable on port 7563): {0}" -f $_.Exception.Message) -Level 'WARN'
+    }
 }
 
 function Initialize-CameraUsedSpaceCache {
@@ -970,8 +1037,10 @@ function Import-CameraRowsFromVmsCamera {
         Write-ExportLog ("Get-VmsRecordingServer failed ({0}); using flat Get-VmsCamera." -f $_.Exception.Message) -Level 'WARN'
     }
 
+    Initialize-CameraDeviceStatusCache -RecordingServers $recorders
     Initialize-CameraUsedSpaceCache -RecordingServers $recorders
-    Write-ExportLog ("Recording enrichment: IncludePlaybackInfo={0}, IncludeUsedSpace={1}" -f $script:IncludePlaybackInfo, $script:IncludeUsedSpace)
+    Write-ExportLog ("Recording enrichment: IncludeDeviceStatus={0}, IncludePlaybackInfo={1}, IncludeUsedSpace={2}" -f `
+        $script:IncludeDeviceStatus, $script:IncludePlaybackInfo, $script:IncludeUsedSpace)
 
     foreach ($recorder in $recorders) {
         $hardwareList = @()
@@ -1471,6 +1540,12 @@ VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion, @Message);
     }
     # else keep script default ($true)
 
+    $deviceStatusSetting = Get-ExportSettingValue -Export $export -Name 'IncludeDeviceStatus' -Default $null
+    if ($null -ne $deviceStatusSetting) {
+        $script:IncludeDeviceStatus = [bool]$deviceStatusSetting
+    }
+    # else keep script default ($true)
+
     $script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
     $script:CameraInventorySource = 'none'
     Get-CameraInventoryRows `
@@ -1514,7 +1589,10 @@ VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion, @Message);
 
         $mapKeys = @(
             'Channel', 'Enabled', 'HardwareName', 'HardwareId', 'Model', 'Address', 'MAC', 'Firmware',
-            'Driver', 'RecorderName', 'RecorderId', 'RecordingEnabled', 'RecordKeyframesOnly',
+            'Driver', 'RecorderName', 'RecorderId',
+            'IsStarted', 'IsMotionDetected', 'IsRecording', 'IsInOverflow',
+            'ErrorNotLicensed', 'ErrorNoConnection', 'StatusTime',
+            'RecordingEnabled', 'RecordKeyframesOnly',
             'PrebufferEnabled', 'PrebufferSeconds', 'RecordingStorageName', 'RecordingPath',
             'ExpectedRetentionDays', 'MediaDatabaseBegin', 'MediaDatabaseEnd', 'UsedSpaceInGB',
             'ActualRetentionDays', 'MeetsRetentionPolicy',
