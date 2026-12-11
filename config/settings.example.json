@@ -1,0 +1,30 @@
+{
+  "SqlServer": {
+    "Server": "AWSCORP-BT8RC7C",
+    "Database": "MilestoneReports",
+    "IntegratedSecurity": true,
+    "Encrypt": true,
+    "TrustServerCertificate": true,
+    "ConnectionTimeoutSeconds": 30,
+    "Comment": "Windows Integrated Security is the default. Do NOT point this at XProtect's own SQL databases. For SQL auth, set IntegratedSecurity to false and supply Username; store the password in Windows Credential Manager (target name below) — never put passwords in this file."
+  },
+  "SqlAuthCredentialTarget": "MilestoneReports/SqlAuth",
+  "Vms": {
+    "ServerAddress": "https://YOUR-MANAGEMENT-SERVER",
+    "UseBasicUser": false,
+    "AcceptEula": true,
+    "CredentialTarget": "Milestone/XProtect",
+    "Comment": "Interactive first run: Connect-Vms -ShowDialog -AcceptEula. For scheduled runs, save a Windows Credential Manager entry named by CredentialTarget (or rely on the MilestonePSTools default connection profile after an interactive login as the task account)."
+  },
+  "Export": {
+    "EnableFilter": "All",
+    "IncludeRetentionInfo": false,
+    "IncludeRecordingStats": false,
+    "IncludePlaybackInfo": true,
+    "IncludeUsedSpace": true,
+    "IncludeDeviceStatus": true,
+    "MarkMissingAsAbsent": true,
+    "LogDirectory": "logs",
+    "Comment": "Camera inventory tries Get-VmsCameraReport first, then falls back to Get-VmsCamera on FillChildren/hw.IDRecorder errors. On the fallback path: live status via Get-VmsDeviceStatus; storage/retention via Get-VmsStorage / Get-VmsStorageRetention / Get-PlaybackInfo; used space via Get-VideoDeviceStatistics. Set IncludeDeviceStatus false to skip recorder port 7563 status calls. PercentRecordedOneWeek stays null without the report cmdlet. Pass -ForceCameraCmdlet to skip the report."
+  }
+}
