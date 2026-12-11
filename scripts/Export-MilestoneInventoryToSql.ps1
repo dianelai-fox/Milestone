@@ -45,7 +45,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.3.3'
+$ScriptVersion = '1.3.4'
 $script:LoggedPropertySamples = New-Object System.Collections.Generic.List[string]
 $script:CameraUsedSpaceById = @{}
 $script:IncludePlaybackInfo = $true
@@ -80,6 +80,23 @@ function Test-IsBlankValue {
     }
     if ($Value -is [string] -and $Value.Trim().Length -eq 0) { return $true }
     return $false
+}
+
+function Get-ExportSettingValue {
+    <#
+      Safe under Set-StrictMode: missing Export.* note-properties must not throw PropertyNotFoundStrict.
+    #>
+    param(
+        $Export,
+        [Parameter(Mandatory)]
+        [string]$Name,
+        $Default = $null
+    )
+    if ($null -eq $Export -or [string]::IsNullOrWhiteSpace($Name)) { return $Default }
+    $prop = $Export.PSObject.Properties[$Name]
+    if (-not $prop) { return $Default }
+    if ($null -eq $prop.Value) { return $Default }
+    return $prop.Value
 }
 
 function Get-CameraClrProperty {
@@ -1364,7 +1381,8 @@ $resolvedSettingsPath = Get-MilestoneSettingsPath -Path $SettingsPath
 $settings = Get-MilestoneSettings -Path $resolvedSettingsPath
 $export = $settings.Export
 
-$logDirRelative = if ($export -and $export.LogDirectory) { [string]$export.LogDirectory } else { 'logs' }
+$logDirSetting = Get-ExportSettingValue -Export $export -Name 'LogDirectory' -Default 'logs'
+$logDirRelative = if (-not (Test-IsBlankValue $logDirSetting)) { [string]$logDirSetting } else { 'logs' }
 $logDir = if ([System.IO.Path]::IsPathRooted($logDirRelative)) { $logDirRelative } else { Join-Path $root $logDirRelative }
 if (-not (Test-Path -LiteralPath $logDir)) {
     New-Item -ItemType Directory -Path $logDir -Force | Out-Null
@@ -1429,23 +1447,29 @@ VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion, @Message);
         }
     }
 
-    $enableFilter = if ($export -and $export.EnableFilter) { [string]$export.EnableFilter } else { 'All' }
-    $includeRetention = ($export -and $export.IncludeRetentionInfo)
-    $includeRecordingStats = ($export -and $export.IncludeRecordingStats)
-    $markMissing = if ($export -and $null -ne $export.MarkMissingAsAbsent) { [bool]$export.MarkMissingAsAbsent } else { $true }
+    $enableFilterSetting = Get-ExportSettingValue -Export $export -Name 'EnableFilter' -Default 'All'
+    $enableFilter = if (-not (Test-IsBlankValue $enableFilterSetting)) { [string]$enableFilterSetting } else { 'All' }
+    $includeRetention = [bool](Get-ExportSettingValue -Export $export -Name 'IncludeRetentionInfo' -Default $false)
+    $includeRecordingStats = [bool](Get-ExportSettingValue -Export $export -Name 'IncludeRecordingStats' -Default $false)
+    $markMissing = [bool](Get-ExportSettingValue -Export $export -Name 'MarkMissingAsAbsent' -Default $true)
 
     # Fallback-path enrichment (when Get-VmsCameraReport is unavailable).
-    # IncludePlaybackInfo defaults ON — set false for faster runs without media begin/end.
-    # IncludeUsedSpace defaults ON — tries Get-VmsCameraStorageInfo / RecorderStatusService2.
-    if ($export -and $null -ne $export.IncludePlaybackInfo) {
-        $script:IncludePlaybackInfo = [bool]$export.IncludePlaybackInfo
+    # Defaults ON when keys are absent from settings.json (older configs).
+    # Set false explicitly to skip media begin/end or used-space lookups.
+    $playbackSetting = Get-ExportSettingValue -Export $export -Name 'IncludePlaybackInfo' -Default $null
+    if ($null -ne $playbackSetting) {
+        $script:IncludePlaybackInfo = [bool]$playbackSetting
     }
     elseif ($includeRetention) {
         $script:IncludePlaybackInfo = $true
     }
-    if ($export -and $null -ne $export.IncludeUsedSpace) {
-        $script:IncludeUsedSpace = [bool]$export.IncludeUsedSpace
+    # else keep script default ($true)
+
+    $usedSpaceSetting = Get-ExportSettingValue -Export $export -Name 'IncludeUsedSpace' -Default $null
+    if ($null -ne $usedSpaceSetting) {
+        $script:IncludeUsedSpace = [bool]$usedSpaceSetting
     }
+    # else keep script default ($true)
 
     $script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
     $script:CameraInventorySource = 'none'
