@@ -108,7 +108,7 @@ Script **v1.3.0+** runs a SQL preflight (connect + create/verify tables) and ins
 .\Export-MilestoneInventoryToSql.ps1 -ShowDialog -CameraSource Camera
 ```
 
-Confirm the log shows `script 1.3.0`, `SQL preflight: PASSED`, `ExportRunId=… (created before VMS collect)`, then camera/hardware MERGE counts.
+Confirm the log shows `script 1.3.1+`, `SQL preflight: PASSED`, `ExportRunId=… (created before VMS collect)`, `Sample properties […]`, and `Camera sample mapped filled/blank` lines.
 
 Rows not seen in the latest successful collection are marked `IsPresentInLastExport = 0` (configurable via `Export.MarkMissingAsAbsent`). They are **not** hard-deleted.
 

@@ -40,7 +40,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.3.1'
+$script:LoggedPropertySamples = New-Object System.Collections.Generic.List[string]
 
 Import-Module (Join-Path $PSScriptRoot 'MilestoneSql.psm1') -Force
 
@@ -60,11 +61,101 @@ function Assert-MilestonePSTools {
     Import-Module MilestonePSTools -ErrorAction Stop
 }
 
+function Test-IsBlankValue {
+    param($Value)
+    if ($null -eq $Value) { return $true }
+    if ($Value -is [string] -and $Value.Trim().Length -eq 0) { return $true }
+    return $false
+}
+
 function Get-PropertyValue {
+    <#
+      MIP ConfigurationItem CLR properties often do not appear in PSObject.Properties.
+      Try note-properties first, then direct member access, then case-insensitive match.
+    #>
     param($Object, [string]$Name)
-    if ($null -eq $Object) { return $null }
+    if ($null -eq $Object -or [string]::IsNullOrWhiteSpace($Name)) { return $null }
+
     $prop = $Object.PSObject.Properties[$Name]
-    if ($prop) { return $prop.Value }
+    if ($prop -and -not (Test-IsBlankValue $prop.Value)) {
+        return $prop.Value
+    }
+
+    try {
+        $direct = $Object.$Name
+        if (-not (Test-IsBlankValue $direct)) {
+            return $direct
+        }
+    }
+    catch {
+        # ignore missing members
+    }
+
+    foreach ($p in $Object.PSObject.Properties) {
+        if ($p.Name -and $p.Name.Equals($Name, [System.StringComparison]::OrdinalIgnoreCase) -and -not (Test-IsBlankValue $p.Value)) {
+            return $p.Value
+        }
+    }
+
+    return $null
+}
+
+function Get-FirstPropertyValue {
+    param($Object, [string[]]$Names)
+    foreach ($name in $Names) {
+        $value = Get-PropertyValue -Object $Object -Name $name
+        if (-not (Test-IsBlankValue $value)) {
+            return $value
+        }
+    }
+    return $null
+}
+
+function Write-SamplePropertyNames {
+    param(
+        [Parameter(Mandatory)]
+        [string]$Label,
+        $Object
+    )
+    if ($null -eq $Object) { return }
+    if ($script:LoggedPropertySamples -contains $Label) { return }
+    [void]$script:LoggedPropertySamples.Add($Label)
+
+    $names = @()
+    try {
+        $names = @($Object.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object -Unique)
+    }
+    catch { }
+
+    if ($names.Count -eq 0) {
+        try {
+            $names = @($Object | Get-Member -MemberType Properties, NoteProperty, Property -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name | Sort-Object -Unique)
+        }
+        catch { }
+    }
+
+    $preview = if ($names.Count -gt 40) {
+        (($names | Select-Object -First 40) -join ', ') + ', ...'
+    }
+    else {
+        $names -join ', '
+    }
+    Write-ExportLog ("Sample properties [{0}] ({1}): {2}" -f $Label, $names.Count, $preview)
+}
+
+function Get-StreamSettingValue {
+    param($Settings, [string[]]$CandidateNames)
+    if ($null -eq $Settings) { return $null }
+    $direct = Get-FirstPropertyValue -Object $Settings -Names $CandidateNames
+    if (-not (Test-IsBlankValue $direct)) { return $direct }
+
+    foreach ($p in $Settings.PSObject.Properties) {
+        foreach ($candidate in $CandidateNames) {
+            if ($p.Name -and $p.Name -match [regex]::Escape($candidate)) {
+                if (-not (Test-IsBlankValue $p.Value)) { return $p.Value }
+            }
+        }
+    }
     return $null
 }
 
@@ -175,61 +266,10 @@ function Test-IsCameraReportIncompatibleError {
     return [bool]($text -match 'FillChildren|IDRecorder|error code\s*4104|multi-part identifier')
 }
 
-function New-CameraInventoryRow {
-    param(
-        $Camera,
-        $Hardware,
-        $Recorder,
-        $HardwareSettings
-    )
+function Get-CameraStreamSnapshot {
+    param($Camera)
 
-    $mac = $null
-    $firmware = $null
-    if ($HardwareSettings) {
-        $mac = Get-PropertyValue $HardwareSettings 'MACAddress'
-        if (-not $mac) { $mac = Get-PropertyValue $HardwareSettings 'MacAddress' }
-        $firmware = Get-PropertyValue $HardwareSettings 'Firmware'
-        if (-not $firmware) { $firmware = Get-PropertyValue $HardwareSettings 'FirmwareVersion' }
-    }
-
-    $recorderUri = $null
-    if ($Recorder) {
-        $recorderUri = Get-PropertyValue $Recorder 'WebServerUri'
-        if (-not $recorderUri) { $recorderUri = Get-PropertyValue $Recorder 'Uri' }
-    }
-
-    $cameraId = Get-RowObjectGuid -Object $Camera -PropertyNames @('Id', 'CameraId')
-
-    return [pscustomobject]@{
-        Id                           = $cameraId
-        Name                         = Get-PropertyValue $Camera 'Name'
-        Channel                      = Get-PropertyValue $Camera 'Channel'
-        Enabled                      = Get-PropertyValue $Camera 'Enabled'
-        State                        = Get-PropertyValue $Camera 'State'
-        LastModified                 = Get-PropertyValue $Camera 'LastModified'
-        IsStarted                    = $null
-        IsMotionDetected             = $null
-        IsRecording                  = $null
-        IsInOverflow                 = $null
-        ErrorNotLicensed             = $null
-        ErrorNoConnection            = $null
-        StatusTime                   = $null
-        GpsCoordinates               = Get-PropertyValue $Camera 'GpsCoordinates'
-        HardwareName                 = if ($Hardware) { Get-PropertyValue $Hardware 'Name' } else { $null }
-        HardwareId                   = if ($Hardware) { Get-RowObjectGuid -Object $Hardware -PropertyNames @('Id', 'HardwareId') } else { $null }
-        Model                        = if ($Hardware) { Get-PropertyValue $Hardware 'Model' } else { $null }
-        Address                      = if ($Hardware) { Get-PropertyValue $Hardware 'Address' } else { $null }
-        MAC                          = $mac
-        Firmware                     = $firmware
-        DriverFamily                 = if ($Hardware) { Get-PropertyValue $Hardware 'DriverFamily' } else { $null }
-        Driver                       = if ($Hardware) {
-            $driver = Get-PropertyValue $Hardware 'DriverName'
-            if (-not $driver) { $driver = Get-PropertyValue $Hardware 'Driver' }
-            $driver
-        } else { $null }
-        RecorderName                 = if ($Recorder) { Get-PropertyValue $Recorder 'Name' } else { $null }
-        RecorderUri                  = $recorderUri
-        RecorderId                   = if ($Recorder) { Get-RowObjectGuid -Object $Recorder -PropertyNames @('Id', 'RecorderId') } else { $null }
+    $result = [ordered]@{
         LiveStream                   = $null
         LiveStreamMode               = $null
         ConfiguredLiveResolution     = $null
@@ -240,21 +280,286 @@ function New-CameraInventoryRow {
         ConfiguredRecordedResolution = $null
         ConfiguredRecordedCodec      = $null
         ConfiguredRecordedFPS        = $null
-        RecordingEnabled             = Get-PropertyValue $Camera 'RecordingEnabled'
-        RecordKeyframesOnly          = $null
-        PrebufferEnabled             = $null
-        PrebufferSeconds             = $null
-        RecordingStorageName         = $null
-        RecordingPath                = $null
-        ExpectedRetentionDays        = $null
+    }
+    if ($null -eq $Camera) { return [pscustomobject]$result }
+
+    # Prefer Get-Stream when available.
+    try {
+        $liveStream = $Camera | Get-Stream -LiveDefault -ErrorAction Stop
+        Write-SamplePropertyNames -Label 'Get-Stream -LiveDefault' -Object $liveStream
+        $result.LiveStream = Get-FirstPropertyValue -Object $liveStream -Names @('Name', 'StreamName', 'DisplayName')
+        $result.LiveStreamMode = Get-FirstPropertyValue -Object $liveStream -Names @('Mode', 'StreamMode', 'LiveMode')
+    }
+    catch { }
+
+    try {
+        $recStream = $Camera | Get-Stream -Recorded -ErrorAction Stop
+        Write-SamplePropertyNames -Label 'Get-Stream -Recorded' -Object $recStream
+        $result.RecordedStream = Get-FirstPropertyValue -Object $recStream -Names @('Name', 'StreamName', 'DisplayName')
+        $result.RecordedStreamMode = Get-FirstPropertyValue -Object $recStream -Names @('Mode', 'StreamMode', 'RecordingMode')
+    }
+    catch {
+        try {
+            $recStream = $Camera | Get-Stream -Recording -ErrorAction Stop
+            $result.RecordedStream = Get-FirstPropertyValue -Object $recStream -Names @('Name', 'StreamName', 'DisplayName')
+            $result.RecordedStreamMode = Get-FirstPropertyValue -Object $recStream -Names @('Mode', 'StreamMode', 'RecordingMode')
+        }
+        catch { }
+    }
+
+    # Driver stream settings (Codec/Resolution/FPS keys vary by driver).
+    try {
+        $streams = @($Camera | Get-CameraSetting -Stream -ErrorAction Stop)
+        if ($streams.Count -gt 0) {
+            Write-SamplePropertyNames -Label 'Get-CameraSetting -Stream[0]' -Object $streams[0]
+            $liveSettings = $streams[0]
+            $result.ConfiguredLiveCodec = Get-StreamSettingValue -Settings $liveSettings -CandidateNames @('Codec', 'Compression', 'VideoCodec')
+            $result.ConfiguredLiveResolution = Get-StreamSettingValue -Settings $liveSettings -CandidateNames @('Resolution', 'DisplayResolution', 'Width')
+            $result.ConfiguredLiveFPS = Get-StreamSettingValue -Settings $liveSettings -CandidateNames @('FPS', 'Framerate', 'FrameRate', 'Fps')
+            if ($streams.Count -gt 1) {
+                $recSettings = $streams[1]
+                $result.ConfiguredRecordedCodec = Get-StreamSettingValue -Settings $recSettings -CandidateNames @('Codec', 'Compression', 'VideoCodec')
+                $result.ConfiguredRecordedResolution = Get-StreamSettingValue -Settings $recSettings -CandidateNames @('Resolution', 'DisplayResolution', 'Width')
+                $result.ConfiguredRecordedFPS = Get-StreamSettingValue -Settings $recSettings -CandidateNames @('FPS', 'Framerate', 'FrameRate', 'Fps')
+            }
+            else {
+                $result.ConfiguredRecordedCodec = $result.ConfiguredLiveCodec
+                $result.ConfiguredRecordedResolution = $result.ConfiguredLiveResolution
+                $result.ConfiguredRecordedFPS = $result.ConfiguredLiveFPS
+            }
+        }
+    }
+    catch {
+        try {
+            $liveSettings = $Camera | Get-CameraSetting -Stream -StreamNumber 0 -ErrorAction Stop
+            Write-SamplePropertyNames -Label 'Get-CameraSetting -StreamNumber 0' -Object $liveSettings
+            $result.ConfiguredLiveCodec = Get-StreamSettingValue -Settings $liveSettings -CandidateNames @('Codec', 'Compression', 'VideoCodec')
+            $result.ConfiguredLiveResolution = Get-StreamSettingValue -Settings $liveSettings -CandidateNames @('Resolution', 'DisplayResolution')
+            $result.ConfiguredLiveFPS = Get-StreamSettingValue -Settings $liveSettings -CandidateNames @('FPS', 'Framerate', 'FrameRate')
+        }
+        catch { }
+    }
+
+    return [pscustomobject]$result
+}
+
+function New-CameraInventoryRow {
+    param(
+        $Camera,
+        $Hardware,
+        $Recorder,
+        $HardwareSettings
+    )
+
+    Write-SamplePropertyNames -Label 'Get-VmsCamera' -Object $Camera
+    Write-SamplePropertyNames -Label 'Get-VmsHardware' -Object $Hardware
+    Write-SamplePropertyNames -Label 'Get-HardwareSetting' -Object $HardwareSettings
+    Write-SamplePropertyNames -Label 'Get-VmsRecordingServer' -Object $Recorder
+
+    $mac = Get-FirstPropertyValue -Object $HardwareSettings -Names @('MacAddress', 'MACAddress', 'MAC', 'Mac')
+    $firmware = Get-FirstPropertyValue -Object $HardwareSettings -Names @('FirmwareVersion', 'Firmware', 'FirmwareName')
+    $model = Get-FirstPropertyValue -Object $Hardware -Names @('Model', 'DeviceModel')
+    if (Test-IsBlankValue $model) {
+        $model = Get-FirstPropertyValue -Object $HardwareSettings -Names @('Model', 'ProductName', 'DeviceModel')
+    }
+
+    $driver = Get-FirstPropertyValue -Object $Hardware -Names @('DriverName', 'Driver', 'DisplayName')
+    $driverFamily = Get-FirstPropertyValue -Object $Hardware -Names @('DriverFamily', 'GroupName', 'DriverGroup')
+    try {
+        if ((Test-IsBlankValue $driver) -and $Hardware -and (Get-Command Get-VmsDeviceDriver -ErrorAction SilentlyContinue)) {
+            $drv = $Hardware | Get-VmsDeviceDriver -ErrorAction Stop
+            Write-SamplePropertyNames -Label 'Get-VmsDeviceDriver' -Object $drv
+            $driver = Get-FirstPropertyValue -Object $drv -Names @('Name', 'DriverName', 'DisplayName')
+            if (Test-IsBlankValue $driverFamily) {
+                $driverFamily = Get-FirstPropertyValue -Object $drv -Names @('GroupName', 'Family', 'DriverFamily')
+            }
+        }
+    }
+    catch { }
+
+    $recorderUri = Get-FirstPropertyValue -Object $Recorder -Names @('WebServerUri', 'Uri', 'ServerUri', 'Hostname')
+    $gps = Get-FirstPropertyValue -Object $Camera -Names @('GpsCoordinates', 'GisPoint', 'GPS')
+    $enabled = Get-PropertyValue -Object $Camera -Name 'Enabled'
+    if ($null -eq $enabled -and $Hardware) {
+        $enabled = Get-PropertyValue -Object $Hardware -Name 'Enabled'
+    }
+    elseif ($Hardware) {
+        $hwEnabled = Get-PropertyValue -Object $Hardware -Name 'Enabled'
+        if ($null -ne $enabled -and $null -ne $hwEnabled) {
+            $enabled = [bool]$enabled -and [bool]$hwEnabled
+        }
+    }
+
+    $streams = Get-CameraStreamSnapshot -Camera $Camera
+
+    # Storage / retention are best-effort and vary by SDK version.
+    $storageName = $null
+    $storagePath = $null
+    $expectedRetention = $null
+    try {
+        $storage = Get-FirstPropertyValue -Object $Camera -Names @('RecordingStorage', 'Storage', 'ArchiveStorage')
+        if ($storage) {
+            Write-SamplePropertyNames -Label 'Camera.RecordingStorage' -Object $storage
+            $storageName = Get-FirstPropertyValue -Object $storage -Names @('Name', 'DisplayName')
+            $storagePath = Get-FirstPropertyValue -Object $storage -Names @('Path', 'Directory', 'DiskPath')
+            $expectedRetention = Get-FirstPropertyValue -Object $storage -Names @('RetainDays', 'RetentionDays', 'Days')
+        }
+    }
+    catch { }
+
+    $cameraId = Get-RowObjectGuid -Object $Camera -PropertyNames @('Id', 'CameraId')
+
+    return [pscustomobject]@{
+        Id                           = $cameraId
+        Name                         = Get-FirstPropertyValue -Object $Camera -Names @('Name', 'DisplayName')
+        Channel                      = Get-PropertyValue -Object $Camera -Name 'Channel'
+        Enabled                      = $enabled
+        State                        = Get-FirstPropertyValue -Object $Camera -Names @('State', 'ItemState')
+        LastModified                 = Get-PropertyValue -Object $Camera -Name 'LastModified'
+        IsStarted                    = $null
+        IsMotionDetected             = $null
+        IsRecording                  = $null
+        IsInOverflow                 = $null
+        ErrorNotLicensed             = $null
+        ErrorNoConnection            = $null
+        StatusTime                   = $null
+        GpsCoordinates               = $gps
+        HardwareName                 = Get-FirstPropertyValue -Object $Hardware -Names @('Name', 'DisplayName')
+        HardwareId                   = Get-RowObjectGuid -Object $Hardware -PropertyNames @('Id', 'HardwareId')
+        Model                        = $model
+        Address                      = Get-FirstPropertyValue -Object $Hardware -Names @('Address', 'Uri', 'Url')
+        MAC                          = $mac
+        Firmware                     = $firmware
+        DriverFamily                 = $driverFamily
+        Driver                       = $driver
+        RecorderName                 = Get-FirstPropertyValue -Object $Recorder -Names @('Name', 'DisplayName', 'HostName')
+        RecorderUri                  = $recorderUri
+        RecorderId                   = Get-RowObjectGuid -Object $Recorder -PropertyNames @('Id', 'RecorderId')
+        LiveStream                   = $streams.LiveStream
+        LiveStreamMode               = $streams.LiveStreamMode
+        ConfiguredLiveResolution     = $streams.ConfiguredLiveResolution
+        ConfiguredLiveCodec          = $streams.ConfiguredLiveCodec
+        ConfiguredLiveFPS            = $streams.ConfiguredLiveFPS
+        RecordedStream               = $streams.RecordedStream
+        RecordedStreamMode           = $streams.RecordedStreamMode
+        ConfiguredRecordedResolution = $streams.ConfiguredRecordedResolution
+        ConfiguredRecordedCodec      = $streams.ConfiguredRecordedCodec
+        ConfiguredRecordedFPS        = $streams.ConfiguredRecordedFPS
+        RecordingEnabled             = Get-PropertyValue -Object $Camera -Name 'RecordingEnabled'
+        RecordKeyframesOnly          = Get-PropertyValue -Object $Camera -Name 'RecordKeyframesOnly'
+        PrebufferEnabled             = Get-PropertyValue -Object $Camera -Name 'PrebufferEnabled'
+        PrebufferSeconds             = Get-PropertyValue -Object $Camera -Name 'PrebufferSeconds'
+        RecordingStorageName         = $storageName
+        RecordingPath                = $storagePath
+        ExpectedRetentionDays        = $expectedRetention
         PercentRecordedOneWeek       = $null
         MediaDatabaseBegin           = $null
         MediaDatabaseEnd             = $null
         UsedSpaceInGB                = $null
         ActualRetentionDays          = $null
         MeetsRetentionPolicy         = $null
-        MotionEnabled                = $null
-        PrivacyMaskEnabled           = $null
+        MotionEnabled                = Get-FirstPropertyValue -Object $Camera -Names @('MotionEnabled', 'MotionDetectionEnabled')
+        PrivacyMaskEnabled           = Get-FirstPropertyValue -Object $Camera -Names @('PrivacyMaskEnabled', 'PrivacyProtectionEnabled')
+    }
+}
+
+function ConvertTo-NormalizedCameraRow {
+    <#
+      Normalize Get-VmsCameraReport rows (or already-normalized rows) into the MERGE shape.
+      Fills blank hardware/recorder fields when parent objects are supplied.
+    #>
+    param(
+        $Row,
+        $Hardware = $null,
+        $Recorder = $null,
+        $HardwareSettings = $null
+    )
+
+    if ($null -eq $Row) { return $null }
+    Write-SamplePropertyNames -Label 'CameraInventoryRow/Report' -Object $Row
+
+    $id = Get-RowObjectGuid -Object $Row -PropertyNames @('Id', 'CameraId')
+    $mac = Get-FirstPropertyValue -Object $Row -Names @('MAC', 'MacAddress', 'MACAddress')
+    if (Test-IsBlankValue $mac) {
+        $mac = Get-FirstPropertyValue -Object $HardwareSettings -Names @('MacAddress', 'MACAddress', 'MAC')
+    }
+    $firmware = Get-FirstPropertyValue -Object $Row -Names @('Firmware', 'FirmwareVersion')
+    if (Test-IsBlankValue $firmware) {
+        $firmware = Get-FirstPropertyValue -Object $HardwareSettings -Names @('FirmwareVersion', 'Firmware')
+    }
+
+    $hardwareName = Get-FirstPropertyValue -Object $Row -Names @('HardwareName')
+    if (Test-IsBlankValue $hardwareName) { $hardwareName = Get-FirstPropertyValue -Object $Hardware -Names @('Name') }
+
+    $hardwareId = Get-RowObjectGuid -Object $Row -PropertyNames @('HardwareId')
+    if (-not $hardwareId) { $hardwareId = Get-RowObjectGuid -Object $Hardware -PropertyNames @('Id', 'HardwareId') }
+
+    $model = Get-FirstPropertyValue -Object $Row -Names @('Model')
+    if (Test-IsBlankValue $model) { $model = Get-FirstPropertyValue -Object $Hardware -Names @('Model') }
+
+    $address = Get-FirstPropertyValue -Object $Row -Names @('Address')
+    if (Test-IsBlankValue $address) { $address = Get-FirstPropertyValue -Object $Hardware -Names @('Address') }
+
+    $recorderName = Get-FirstPropertyValue -Object $Row -Names @('RecorderName')
+    if (Test-IsBlankValue $recorderName) { $recorderName = Get-FirstPropertyValue -Object $Recorder -Names @('Name') }
+
+    $recorderUri = Get-FirstPropertyValue -Object $Row -Names @('RecorderUri')
+    if (Test-IsBlankValue $recorderUri) { $recorderUri = Get-FirstPropertyValue -Object $Recorder -Names @('WebServerUri', 'Uri') }
+
+    $recorderId = Get-RowObjectGuid -Object $Row -PropertyNames @('RecorderId')
+    if (-not $recorderId) { $recorderId = Get-RowObjectGuid -Object $Recorder -PropertyNames @('Id', 'RecorderId') }
+
+    return [pscustomobject]@{
+        Id                           = $id
+        Name                         = Get-FirstPropertyValue -Object $Row -Names @('Name', 'DisplayName')
+        Channel                      = Get-FirstPropertyValue -Object $Row -Names @('Channel')
+        Enabled                      = Get-FirstPropertyValue -Object $Row -Names @('Enabled')
+        State                        = Get-FirstPropertyValue -Object $Row -Names @('State')
+        LastModified                 = Get-FirstPropertyValue -Object $Row -Names @('LastModified')
+        IsStarted                    = Get-FirstPropertyValue -Object $Row -Names @('IsStarted')
+        IsMotionDetected             = Get-FirstPropertyValue -Object $Row -Names @('IsMotionDetected')
+        IsRecording                  = Get-FirstPropertyValue -Object $Row -Names @('IsRecording')
+        IsInOverflow                 = Get-FirstPropertyValue -Object $Row -Names @('IsInOverflow')
+        ErrorNotLicensed             = Get-FirstPropertyValue -Object $Row -Names @('ErrorNotLicensed')
+        ErrorNoConnection            = Get-FirstPropertyValue -Object $Row -Names @('ErrorNoConnection')
+        StatusTime                   = Get-FirstPropertyValue -Object $Row -Names @('StatusTime')
+        GpsCoordinates               = Get-FirstPropertyValue -Object $Row -Names @('GpsCoordinates', 'GisPoint')
+        HardwareName                 = $hardwareName
+        HardwareId                   = $hardwareId
+        Model                        = $model
+        Address                      = $address
+        MAC                          = $mac
+        Firmware                     = $firmware
+        DriverFamily                 = Get-FirstPropertyValue -Object $Row -Names @('DriverFamily')
+        Driver                       = Get-FirstPropertyValue -Object $Row -Names @('Driver', 'DriverName')
+        RecorderName                 = $recorderName
+        RecorderUri                  = $recorderUri
+        RecorderId                   = $recorderId
+        LiveStream                   = Get-FirstPropertyValue -Object $Row -Names @('LiveStream')
+        LiveStreamMode               = Get-FirstPropertyValue -Object $Row -Names @('LiveStreamMode')
+        ConfiguredLiveResolution     = Get-FirstPropertyValue -Object $Row -Names @('ConfiguredLiveResolution', 'LiveResolution')
+        ConfiguredLiveCodec          = Get-FirstPropertyValue -Object $Row -Names @('ConfiguredLiveCodec', 'LiveCodec')
+        ConfiguredLiveFPS            = Get-FirstPropertyValue -Object $Row -Names @('ConfiguredLiveFPS', 'LiveFPS')
+        RecordedStream               = Get-FirstPropertyValue -Object $Row -Names @('RecordedStream', 'RecordingStream')
+        RecordedStreamMode           = Get-FirstPropertyValue -Object $Row -Names @('RecordedStreamMode')
+        ConfiguredRecordedResolution = Get-FirstPropertyValue -Object $Row -Names @('ConfiguredRecordedResolution', 'RecordingResolution')
+        ConfiguredRecordedCodec      = Get-FirstPropertyValue -Object $Row -Names @('ConfiguredRecordedCodec', 'RecordingCodec')
+        ConfiguredRecordedFPS        = Get-FirstPropertyValue -Object $Row -Names @('ConfiguredRecordedFPS', 'RecordingFPS')
+        RecordingEnabled             = Get-FirstPropertyValue -Object $Row -Names @('RecordingEnabled')
+        RecordKeyframesOnly          = Get-FirstPropertyValue -Object $Row -Names @('RecordKeyframesOnly')
+        PrebufferEnabled             = Get-FirstPropertyValue -Object $Row -Names @('PrebufferEnabled', 'PreBufferEnabled')
+        PrebufferSeconds             = Get-FirstPropertyValue -Object $Row -Names @('PrebufferSeconds', 'PreBufferSeconds')
+        RecordingStorageName         = Get-FirstPropertyValue -Object $Row -Names @('RecordingStorageName', 'StorageName')
+        RecordingPath                = Get-FirstPropertyValue -Object $Row -Names @('RecordingPath', 'StoragePath')
+        ExpectedRetentionDays        = Get-FirstPropertyValue -Object $Row -Names @('ExpectedRetentionDays')
+        PercentRecordedOneWeek       = Get-FirstPropertyValue -Object $Row -Names @('PercentRecordedOneWeek')
+        MediaDatabaseBegin           = Get-FirstPropertyValue -Object $Row -Names @('MediaDatabaseBegin')
+        MediaDatabaseEnd             = Get-FirstPropertyValue -Object $Row -Names @('MediaDatabaseEnd')
+        UsedSpaceInGB                = Get-FirstPropertyValue -Object $Row -Names @('UsedSpaceInGB')
+        ActualRetentionDays          = Get-FirstPropertyValue -Object $Row -Names @('ActualRetentionDays')
+        MeetsRetentionPolicy         = Get-FirstPropertyValue -Object $Row -Names @('MeetsRetentionPolicy')
+        MotionEnabled                = Get-FirstPropertyValue -Object $Row -Names @('MotionEnabled')
+        PrivacyMaskEnabled           = Get-FirstPropertyValue -Object $Row -Names @('PrivacyMaskEnabled')
     }
 }
 
@@ -380,7 +685,7 @@ function Import-CameraRowsFromReport {
 
     $reportRows = @(Get-VmsCameraReport @cameraParams -ErrorAction Stop)
     foreach ($row in $reportRows) {
-        Add-CameraInventoryRow -Row $row
+        Add-CameraInventoryRow -Row (ConvertTo-NormalizedCameraRow -Row $row)
     }
     Write-ExportLog ("Get-VmsCameraReport returned {0} row(s)." -f $reportRows.Count)
 }
@@ -398,6 +703,7 @@ function Get-CameraInventoryRows {
 
     $script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
     $script:CameraInventorySource = 'none'
+    $script:LoggedPropertySamples = New-Object System.Collections.Generic.List[string]
 
     $useCameraOnly = $ForceCameraCmdlet -or $CameraSource -eq 'Camera'
     $useReportOnly = (-not $ForceCameraCmdlet) -and $CameraSource -eq 'Report'
@@ -792,6 +1098,20 @@ VALUES (@StartedUtc, @Status, @HostName, @ScriptVersion, @Message);
         if (-not $sampleId) {
             Write-ExportLog 'WARNING: first camera row has no resolvable CameraId.' -Level 'WARN'
         }
+
+        $mapKeys = @(
+            'Channel', 'Enabled', 'HardwareName', 'HardwareId', 'Model', 'Address', 'MAC', 'Firmware',
+            'Driver', 'RecorderName', 'RecorderId', 'RecordingEnabled', 'PrebufferEnabled', 'PrebufferSeconds',
+            'ConfiguredLiveCodec', 'ConfiguredLiveResolution', 'ConfiguredLiveFPS'
+        )
+        $filled = @()
+        $blank = @()
+        foreach ($key in $mapKeys) {
+            $val = Get-PropertyValue -Object $sample -Name $key
+            if (Test-IsBlankValue $val) { $blank += $key } else { $filled += $key }
+        }
+        Write-ExportLog ("Camera sample mapped filled: {0}" -f ($(if ($filled) { $filled -join ', ' } else { '(none)' })))
+        Write-ExportLog ("Camera sample mapped blank: {0}" -f ($(if ($blank) { $blank -join ', ' } else { '(none)' })))
     }
 
     if ($cameras.Count -eq 0 -and -not $AllowEmptyCameraExport) {
