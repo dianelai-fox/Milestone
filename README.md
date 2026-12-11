@@ -101,7 +101,13 @@ Fallback rows still populate identity, enablement, hardware, and recorder fields
 .\Export-MilestoneInventoryToSql.ps1 -ShowDialog -ForceCameraCmdlet
 ```
 
-Script **v1.1.1+** fixes a PowerShell array-return bug in v1.1.0 that could log success while writing **0** `dbo.Camera` rows. Confirm the log line `script 1.1.1` (or newer) and `Camera MERGE statements=` &gt; 0.
+Script **v1.2.0+** refuses `Succeeded` unless `dbo.Camera` rows for the run are verified in SQL (unless `-AllowEmptyCameraExport`). Prefer:
+
+```powershell
+.\Export-MilestoneInventoryToSql.ps1 -ShowDialog -CameraSource Camera
+```
+
+Confirm the log shows `script 1.2.0`, `Cameras ready for MERGE: N` with N &gt; 0, and `SQL verify: ... dbo.Camera rows for this run=` &gt; 0.
 
 Rows not seen in the latest successful collection are marked `IsPresentInLastExport = 0` (configurable via `Export.MarkMissingAsAbsent`). They are **not** hard-deleted.
 

@@ -22,6 +22,9 @@
 
 .EXAMPLE
   .\Export-MilestoneInventoryToSql.ps1 -ForceCameraCmdlet
+
+.EXAMPLE
+  .\Export-MilestoneInventoryToSql.ps1 -ShowDialog -CameraSource Camera
 #>
 [CmdletBinding()]
 param(
@@ -29,12 +32,15 @@ param(
     [switch]$ShowDialog,
     [switch]$SkipConnect,
     [switch]$ForceCameraCmdlet,
+    [ValidateSet('Auto', 'Report', 'Camera')]
+    [string]$CameraSource = 'Auto',
+    [switch]$AllowEmptyCameraExport,
     [switch]$WhatIf
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$ScriptVersion = '1.1.1'
+$ScriptVersion = '1.2.0'
 
 Import-Module (Join-Path $PSScriptRoot 'MilestoneSql.psm1') -Force
 
@@ -94,8 +100,10 @@ function Get-RowObjectGuid {
     )
     if ($null -eq $Object) { return $null }
 
-    # Nested array from a bad return path — not a camera row.
-    if ($Object -is [System.Array]) { return $null }
+    # Nested array/list from a bad return path — not a camera row.
+    if (($Object -is [System.Array] -or $Object -is [System.Collections.IList]) -and -not ($Object -is [string])) {
+        return $null
+    }
 
     foreach ($name in $PropertyNames) {
         $guid = Resolve-VmsGuid (Get-PropertyValue $Object $name)
@@ -134,28 +142,17 @@ function Get-RowObjectGuid {
     return $null
 }
 
-function ConvertTo-FlatObjectArray {
-    <#
-      Flatten one level of accidental nesting from pipeline return quirks.
-      Returns object[] without going through the pipeline (avoids unwrap bugs).
-    #>
-    param($InputObject)
-
-    $list = New-Object System.Collections.Generic.List[object]
-    foreach ($item in @($InputObject)) {
-        if ($null -eq $item) { continue }
-        if (($item -is [System.Array] -or ($item -is [System.Collections.IList])) -and -not ($item -is [string]) -and -not ($item -is [System.Collections.IDictionary])) {
-            # Nested array of rows (the v1.1.0 Write-Output -NoEnumerate bug).
-            if ($item.Count -gt 0 -and $null -ne (Get-PropertyValue $item[0] 'Id')) {
-                foreach ($child in $item) {
-                    if ($null -ne $child) { [void]$list.Add($child) }
-                }
-                continue
-            }
+function Add-CameraInventoryRow {
+    param($Row)
+    if ($null -eq $Row) { return }
+    # Never add nested collections as a single "row".
+    if (($Row -is [System.Array] -or $Row -is [System.Collections.IList]) -and -not ($Row -is [string])) {
+        foreach ($child in $Row) {
+            Add-CameraInventoryRow -Row $child
         }
-        [void]$list.Add($item)
+        return
     }
-    return $list.ToArray()
+    [void]$script:CameraInventoryRows.Add($Row)
 }
 
 function Test-IsCameraReportIncompatibleError {
@@ -261,21 +258,22 @@ function New-CameraInventoryRow {
     }
 }
 
-function Get-CameraRowsFromVmsCamera {
+function Import-CameraRowsFromVmsCamera {
     <#
-      Build dbo.Camera-compatible rows without Get-VmsCameraReport.
-      Walks RecordingServer → Hardware → Camera when possible; falls back to a flat Get-VmsCamera pass.
+      Append dbo.Camera-compatible rows using Get-VmsCamera (+ parents).
+      Writes only into $script:CameraInventoryRows — never returns collections
+      through the pipeline (avoids PowerShell unwrap/nesting bugs).
     #>
     param(
         [Parameter(Mandatory)]
         [string]$EnableFilter
     )
 
-    $rows = New-Object System.Collections.Generic.List[object]
-
+    $before = $script:CameraInventoryRows.Count
     $recorders = @()
     try {
         $recorders = @(Get-VmsRecordingServer -ErrorAction Stop)
+        Write-ExportLog ("Get-VmsRecordingServer returned {0} recorder(s)." -f $recorders.Count)
     }
     catch {
         Write-ExportLog ("Get-VmsRecordingServer failed ({0}); using flat Get-VmsCamera." -f $_.Exception.Message) -Level 'WARN'
@@ -296,14 +294,11 @@ function Get-CameraRowsFromVmsCamera {
             }
         }
 
+        Write-ExportLog ("Recorder '{0}': {1} hardware device(s)." -f $recorder.Name, $hardwareList.Count)
+
         foreach ($hw in $hardwareList) {
             $hwSettings = $null
-            try {
-                $hwSettings = $hw | Get-HardwareSetting -ErrorAction Stop
-            }
-            catch {
-                # optional
-            }
+            try { $hwSettings = $hw | Get-HardwareSetting -ErrorAction Stop } catch { }
 
             $camerasOnHw = @()
             try {
@@ -320,14 +315,40 @@ function Get-CameraRowsFromVmsCamera {
             }
 
             foreach ($cam in $camerasOnHw) {
-                [void]$rows.Add((New-CameraInventoryRow -Camera $cam -Hardware $hw -Recorder $recorder -HardwareSettings $hwSettings))
+                Add-CameraInventoryRow -Row (New-CameraInventoryRow -Camera $cam -Hardware $hw -Recorder $recorder -HardwareSettings $hwSettings)
             }
         }
     }
 
-    if ($rows.Count -eq 0) {
-        Write-ExportLog 'Hierarchical camera walk returned 0 rows; trying Get-VmsCamera -EnableFilter...' -Level 'WARN'
-        foreach ($cam in @(Get-VmsCamera -EnableFilter $EnableFilter -ErrorAction Stop)) {
+    if ($script:CameraInventoryRows.Count -eq $before) {
+        Write-ExportLog 'Hierarchical camera walk added 0 rows; trying flat Get-VmsCamera...' -Level 'WARN'
+        $flat = @()
+        try {
+            $flat = @(Get-VmsCamera -EnableFilter $EnableFilter -ErrorAction Stop)
+        }
+        catch {
+            Write-ExportLog ("Get-VmsCamera -EnableFilter $EnableFilter failed: {0}" -f $_.Exception.Message) -Level 'WARN'
+        }
+        if ($flat.Count -eq 0 -and $EnableFilter -ne 'Enabled') {
+            try {
+                $flat = @(Get-VmsCamera -EnableFilter Enabled -ErrorAction Stop)
+                Write-ExportLog ("Flat Get-VmsCamera -EnableFilter Enabled returned {0}." -f $flat.Count)
+            }
+            catch {
+                Write-ExportLog ("Get-VmsCamera -EnableFilter Enabled failed: {0}" -f $_.Exception.Message) -Level 'WARN'
+            }
+        }
+        if ($flat.Count -eq 0) {
+            try {
+                $flat = @(Get-VmsCamera -ErrorAction Stop)
+                Write-ExportLog ("Flat Get-VmsCamera (default) returned {0}." -f $flat.Count)
+            }
+            catch {
+                Write-ExportLog ("Get-VmsCamera (default) failed: {0}" -f $_.Exception.Message) -Level 'WARN'
+            }
+        }
+
+        foreach ($cam in $flat) {
             $hw = $null
             $recorder = $null
             $hwSettings = $null
@@ -336,13 +357,32 @@ function Get-CameraRowsFromVmsCamera {
                 try { $recorder = $hw | Get-VmsParentItem -ErrorAction Stop } catch { }
                 try { $hwSettings = $hw | Get-HardwareSetting -ErrorAction Stop } catch { }
             }
-            [void]$rows.Add((New-CameraInventoryRow -Camera $cam -Hardware $hw -Recorder $recorder -HardwareSettings $hwSettings))
+            Add-CameraInventoryRow -Row (New-CameraInventoryRow -Camera $cam -Hardware $hw -Recorder $recorder -HardwareSettings $hwSettings)
         }
     }
 
-    # Unary comma prevents PowerShell from enumerating the List into the pipeline
-    # (otherwise `$x = Get-CameraRowsFromVmsCamera` would keep only the last camera).
-    return , $rows
+    $added = $script:CameraInventoryRows.Count - $before
+    Write-ExportLog ("Get-VmsCamera path added {0} camera row(s) (total now {1})." -f $added, $script:CameraInventoryRows.Count)
+}
+
+function Import-CameraRowsFromReport {
+    param(
+        [Parameter(Mandatory)]
+        [string]$EnableFilter,
+        [bool]$IncludeRetentionInfo,
+        [bool]$IncludeRecordingStats
+    )
+
+    Write-ExportLog "Collecting cameras (Get-VmsCameraReport, EnableFilter=$EnableFilter)..."
+    $cameraParams = @{ EnableFilter = $EnableFilter }
+    if ($IncludeRetentionInfo) { $cameraParams['IncludeRetentionInfo'] = $true }
+    if ($IncludeRecordingStats) { $cameraParams['IncludeRecordingStats'] = $true }
+
+    $reportRows = @(Get-VmsCameraReport @cameraParams -ErrorAction Stop)
+    foreach ($row in $reportRows) {
+        Add-CameraInventoryRow -Row $row
+    }
+    Write-ExportLog ("Get-VmsCameraReport returned {0} row(s)." -f $reportRows.Count)
 }
 
 function Get-CameraInventoryRows {
@@ -351,58 +391,58 @@ function Get-CameraInventoryRows {
         [string]$EnableFilter,
         [bool]$IncludeRetentionInfo,
         [bool]$IncludeRecordingStats,
-        [bool]$ForceCameraCmdlet
+        [bool]$ForceCameraCmdlet,
+        [ValidateSet('Auto', 'Report', 'Camera')]
+        [string]$CameraSource = 'Auto'
     )
 
-    # Always assign through $script:CameraInventoryRows to avoid pipeline array unwrap bugs
-    # (v1.1.0 used Write-Output -NoEnumerate, which nested the array and caused 0 dbo.Camera MERGEs).
     $script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
     $script:CameraInventorySource = 'none'
 
-    if ($ForceCameraCmdlet) {
-        Write-ExportLog "Collecting cameras via Get-VmsCamera fallback (-ForceCameraCmdlet, EnableFilter=$EnableFilter)..."
-        $fallbackRows = Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
-        foreach ($row in $fallbackRows) { [void]$script:CameraInventoryRows.Add($row) }
-        $script:CameraInventorySource = 'Get-VmsCamera (-ForceCameraCmdlet)'
-        Write-ExportLog "Camera source: $($script:CameraInventorySource)"
+    $useCameraOnly = $ForceCameraCmdlet -or $CameraSource -eq 'Camera'
+    $useReportOnly = (-not $ForceCameraCmdlet) -and $CameraSource -eq 'Report'
+    $useAuto = (-not $ForceCameraCmdlet) -and $CameraSource -eq 'Auto'
+
+    if ($useCameraOnly) {
+        Write-ExportLog "CameraSource=Camera / -ForceCameraCmdlet: using Get-VmsCamera only (EnableFilter=$EnableFilter)..."
+        Import-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
+        $script:CameraInventorySource = 'Get-VmsCamera'
+        Write-ExportLog "Camera source: $($script:CameraInventorySource); rows=$($script:CameraInventoryRows.Count)"
         return
     }
 
-    Write-ExportLog "Collecting cameras (Get-VmsCameraReport, EnableFilter=$EnableFilter)..."
-    $cameraParams = @{ EnableFilter = $EnableFilter }
-    if ($IncludeRetentionInfo) { $cameraParams['IncludeRetentionInfo'] = $true }
-    if ($IncludeRecordingStats) { $cameraParams['IncludeRecordingStats'] = $true }
-
-    try {
-        $reportRows = @(Get-VmsCameraReport @cameraParams -ErrorAction Stop)
-        if ($reportRows.Count -eq 0) {
-            Write-ExportLog 'Get-VmsCameraReport returned 0 rows; trying Get-VmsCamera fallback...' -Level 'WARN'
-            $fallbackRows = Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
-            if ($fallbackRows.Count -gt 0) {
-                foreach ($row in $fallbackRows) { [void]$script:CameraInventoryRows.Add($row) }
-                $script:CameraInventorySource = 'Get-VmsCamera (empty-report fallback)'
-                Write-ExportLog "Camera source: $($script:CameraInventorySource)"
-                return
+    if ($useReportOnly -or $useAuto) {
+        try {
+            Import-CameraRowsFromReport -EnableFilter $EnableFilter -IncludeRetentionInfo $IncludeRetentionInfo -IncludeRecordingStats $IncludeRecordingStats
+            $script:CameraInventorySource = 'Get-VmsCameraReport'
+        }
+        catch {
+            $compatible = Test-IsCameraReportIncompatibleError -ErrorRecord $_
+            Write-ExportLog ("Get-VmsCameraReport failed ({0})." -f $_.Exception.Message) -Level 'WARN'
+            if ($useReportOnly -and -not $compatible) {
+                throw
             }
-        }
-
-        foreach ($row in $reportRows) { [void]$script:CameraInventoryRows.Add($row) }
-        $script:CameraInventorySource = 'Get-VmsCameraReport'
-        Write-ExportLog "Camera source: $($script:CameraInventorySource)"
-        return
-    }
-    catch {
-        $compatible = Test-IsCameraReportIncompatibleError -ErrorRecord $_
-        Write-ExportLog ("Get-VmsCameraReport failed ({0}); attempting Get-VmsCamera fallback." -f $_.Exception.Message) -Level 'WARN'
-        $fallbackRows = Get-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
-        foreach ($row in $fallbackRows) { [void]$script:CameraInventoryRows.Add($row) }
-        $script:CameraInventorySource = 'Get-VmsCamera (error fallback)'
-        Write-ExportLog "Camera source: $($script:CameraInventorySource); fallback rows=$($script:CameraInventoryRows.Count)"
-
-        if ($script:CameraInventoryRows.Count -eq 0 -and -not $compatible) {
-            throw
+            $script:CameraInventorySource = 'Get-VmsCamera (report error fallback)'
         }
     }
+
+    # Auto: if report failed or returned nothing, always try Get-VmsCamera.
+    if ($useAuto -and $script:CameraInventoryRows.Count -eq 0) {
+        Write-ExportLog 'No camera rows from report path; running Get-VmsCamera collection...' -Level 'WARN'
+        Import-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
+        if ($script:CameraInventorySource -eq 'Get-VmsCameraReport' -or $script:CameraInventorySource -eq 'none') {
+            $script:CameraInventorySource = 'Get-VmsCamera (empty/error fallback)'
+        }
+    }
+
+    # Report-only with empty result: still try camera cmdlets unless explicitly Report-only empty is ok.
+    if ($useReportOnly -and $script:CameraInventoryRows.Count -eq 0) {
+        Write-ExportLog 'CameraSource=Report returned 0 rows; attempting Get-VmsCamera rescue...' -Level 'WARN'
+        Import-CameraRowsFromVmsCamera -EnableFilter $EnableFilter
+        $script:CameraInventorySource = 'Get-VmsCamera (report-empty rescue)'
+    }
+
+    Write-ExportLog "Camera source: $($script:CameraInventorySource); rows=$($script:CameraInventoryRows.Count)"
 }
 
 function Merge-CameraRow {
@@ -687,27 +727,52 @@ $includeRetention = ($export -and $export.IncludeRetentionInfo)
 $includeRecordingStats = ($export -and $export.IncludeRecordingStats)
 $markMissing = if ($export -and $null -ne $export.MarkMissingAsAbsent) { [bool]$export.MarkMissingAsAbsent } else { $true }
 
-$script:CameraInventoryRows = $null
+$script:CameraInventoryRows = New-Object System.Collections.Generic.List[object]
 $script:CameraInventorySource = 'none'
 Get-CameraInventoryRows `
     -EnableFilter $enableFilter `
     -IncludeRetentionInfo ([bool]$includeRetention) `
     -IncludeRecordingStats ([bool]$includeRecordingStats) `
-    -ForceCameraCmdlet:$ForceCameraCmdlet | Out-Null
+    -ForceCameraCmdlet:$ForceCameraCmdlet `
+    -CameraSource $CameraSource
 
-$cameras = @($script:CameraInventoryRows)
-# Defense in depth against a nested array from older return patterns.
-if ($cameras.Count -eq 1 -and ($cameras[0] -is [System.Array] -or $cameras[0] -is [System.Collections.IList]) -and -not ($cameras[0] -is [string])) {
-    Write-ExportLog 'Flattening nested camera array from inventory collector.' -Level 'WARN'
-    $cameras = @(ConvertTo-FlatObjectArray -InputObject $cameras)
+# Snapshot rows into a plain List (never pass nested collections into MERGE).
+$cameras = New-Object System.Collections.Generic.List[object]
+foreach ($row in @($script:CameraInventoryRows.ToArray())) {
+    if ($null -eq $row) { continue }
+    if (($row -is [System.Array] -or $row -is [System.Collections.IList]) -and -not ($row -is [string])) {
+        Write-ExportLog 'Removing nested collection entry from camera inventory.' -Level 'WARN'
+        foreach ($child in $row) {
+            if ($null -eq $child) { continue }
+            if (($child -is [System.Array] -or $child -is [System.Collections.IList]) -and -not ($child -is [string])) {
+                continue
+            }
+            [void]$cameras.Add($child)
+        }
+        continue
+    }
+    [void]$cameras.Add($row)
 }
 
-Write-ExportLog ("Cameras returned: {0} (source={1})" -f $cameras.Count, $script:CameraInventorySource)
+Write-ExportLog ("Cameras ready for MERGE: {0} (source={1})" -f $cameras.Count, $script:CameraInventorySource)
 if ($cameras.Count -gt 0) {
     $sample = $cameras[0]
-    Write-ExportLog ("Camera sample: Name='{0}' Id='{1}'" -f `
+    $sampleId = Get-RowObjectGuid -Object $sample -PropertyNames @('Id', 'CameraId')
+    Write-ExportLog ("Camera sample: Name='{0}' Id='{1}' Type={2}" -f `
         (ConvertTo-SqlString (Get-PropertyValue $sample 'Name') 128), `
-        (Get-RowObjectGuid -Object $sample -PropertyNames @('Id', 'CameraId')))
+        $sampleId, `
+        $sample.GetType().FullName)
+    if (-not $sampleId) {
+        Write-ExportLog 'WARNING: first camera row has no resolvable CameraId.' -Level 'WARN'
+    }
+}
+
+if ($cameras.Count -eq 0 -and -not $AllowEmptyCameraExport) {
+    throw @"
+No cameras were collected from Milestone (source=$($script:CameraInventorySource), EnableFilter=$enableFilter).
+Refusing to report success with an empty dbo.Camera export.
+Re-run with -ForceCameraCmdlet or -CameraSource Camera, or pass -AllowEmptyCameraExport if zero cameras is expected.
+"@
 }
 
 Write-ExportLog "Collecting hardware (Get-VmsHardware, EnableFilter=$enableFilter)..."
@@ -808,6 +873,24 @@ Likely CameraId mapping failure. Confirm script version is $ScriptVersion and in
 "@
         }
 
+        $dbCameraCountForRun = [int](Invoke-MilestoneSqlScalar -Connection $conn -Transaction $tx -CommandText @'
+SELECT COUNT(*) FROM dbo.Camera WHERE LastExportRunId = @ExportRunId;
+'@ -Parameters @{ '@ExportRunId' = $exportRunId })
+        $dbCameraTotal = [int](Invoke-MilestoneSqlScalar -Connection $conn -Transaction $tx -CommandText 'SELECT COUNT(*) FROM dbo.Camera;')
+        $dbNameCheck = [string](Invoke-MilestoneSqlScalar -Connection $conn -Transaction $tx -CommandText 'SELECT DB_NAME();')
+        Write-ExportLog ("SQL verify: DB={0}; dbo.Camera rows for this run={1}; dbo.Camera total={2}" -f $dbNameCheck, $dbCameraCountForRun, $dbCameraTotal)
+
+        if (-not $AllowEmptyCameraExport) {
+            if ($cameraUpserts -eq 0 -or $dbCameraCountForRun -eq 0) {
+                throw @"
+Camera export verification failed (script $ScriptVersion).
+Collected=$($cameras.Count); MERGE upserts=$cameraUpserts; skipped=$cameraSkipped;
+SQL dbo.Camera rows with LastExportRunId=$exportRunId => $dbCameraCountForRun (DB=$dbNameCheck).
+Refusing Succeeded status. Re-run with -ForceCameraCmdlet and share the export log + ExportRun row.
+"@
+            }
+        }
+
         if ($markMissing) {
             $camerasAbsent = [int](Invoke-MilestoneSqlNonQuery -Connection $conn -Transaction $tx -CommandText @'
 UPDATE dbo.Camera
@@ -829,6 +912,9 @@ WHERE LastExportRunId <> @ExportRunId OR LastExportRunId IS NULL;
         throw
     }
 
+    $finalStatus = 'Succeeded'
+    $finalMessage = "Cameras=$($cameras.Count); CameraSource=$($script:CameraInventorySource); CameraSkipped=$cameraSkipped; Hardware=$(@($hardwareRows).Count); HardwareSkipped=$hardwareSkipped; CameraRowsInDbForRun verified"
+
     [void](Invoke-MilestoneSqlNonQuery -Connection $conn -CommandText @'
 UPDATE dbo.ExportRun
 SET CompletedUtc = @CompletedUtc,
@@ -841,12 +927,12 @@ SET CompletedUtc = @CompletedUtc,
 WHERE ExportRunId = @ExportRunId;
 '@ -Parameters @{
         '@CompletedUtc'           = (Get-Date).ToUniversalTime()
-        '@Status'                 = 'Succeeded'
+        '@Status'                 = $finalStatus
         '@CameraRowsUpserted'     = $cameraUpserts
         '@HardwareRowsUpserted'   = $hardwareUpserts
         '@CamerasMarkedAbsent'    = $camerasAbsent
         '@HardwareMarkedAbsent'  = $hardwareAbsent
-        '@Message'                = "Cameras=$($cameras.Count); CameraSource=$($script:CameraInventorySource); CameraSkipped=$cameraSkipped; Hardware=$(@($hardwareRows).Count); HardwareSkipped=$hardwareSkipped"
+        '@Message'                = $finalMessage
         '@ExportRunId'            = $exportRunId
     })
 

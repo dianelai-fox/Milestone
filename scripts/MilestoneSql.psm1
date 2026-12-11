@@ -130,6 +130,30 @@ function New-MilestoneSqlConnection {
     return $conn
 }
 
+function Add-MilestoneSqlParameter {
+    param(
+        [Parameter(Mandatory)]
+        [System.Data.SqlClient.SqlCommand]$Command,
+        [Parameter(Mandatory)]
+        [string]$Name,
+        $Value
+    )
+
+    if ($null -eq $Value) {
+        [void]$Command.Parameters.AddWithValue($Name, [DBNull]::Value)
+        return
+    }
+
+    # Explicit UniqueIdentifier avoids rare AddWithValue GUID inference issues.
+    if ($Value -is [guid]) {
+        $p = $Command.Parameters.Add($Name, [System.Data.SqlDbType]::UniqueIdentifier)
+        $p.Value = $Value
+        return
+    }
+
+    [void]$Command.Parameters.AddWithValue($Name, $Value)
+}
+
 function Invoke-MilestoneSqlNonQuery {
     [CmdletBinding()]
     param(
@@ -150,13 +174,7 @@ function Invoke-MilestoneSqlNonQuery {
 
     if ($Parameters) {
         foreach ($key in $Parameters.Keys) {
-            $value = $Parameters[$key]
-            if ($null -eq $value) {
-                [void]$cmd.Parameters.AddWithValue($key, [DBNull]::Value)
-            }
-            else {
-                [void]$cmd.Parameters.AddWithValue($key, $value)
-            }
+            Add-MilestoneSqlParameter -Command $cmd -Name $key -Value $Parameters[$key]
         }
     }
 
@@ -183,13 +201,7 @@ function Invoke-MilestoneSqlScalar {
 
     if ($Parameters) {
         foreach ($key in $Parameters.Keys) {
-            $value = $Parameters[$key]
-            if ($null -eq $value) {
-                [void]$cmd.Parameters.AddWithValue($key, [DBNull]::Value)
-            }
-            else {
-                [void]$cmd.Parameters.AddWithValue($key, $value)
-            }
+            Add-MilestoneSqlParameter -Command $cmd -Name $key -Value $Parameters[$key]
         }
     }
 
