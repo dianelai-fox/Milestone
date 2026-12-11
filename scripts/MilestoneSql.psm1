@@ -418,7 +418,13 @@ function ConvertTo-SqlInt {
     param($Value)
     if ($null -eq $Value -or $Value -eq '') { return $null }
     try {
-        return [int]$Value
+        if ($Value -is [timespan]) {
+            return [int][math]::Round($Value.TotalSeconds)
+        }
+        if ($Value -is [bool]) {
+            return $(if ($Value) { 1 } else { 0 })
+        }
+        return [int][math]::Round([double]$Value)
     }
     catch {
         return $null

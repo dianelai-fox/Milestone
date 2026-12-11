@@ -100,7 +100,9 @@ Fallback rows still populate identity, enablement, hardware, and recorder fields
 | `dbo.Camera` column | Fallback source |
 |---|---|
 | `RecordKeyframesOnly`, `PrebufferEnabled`, `PrebufferSeconds` | Camera CLR properties from `Get-VmsCamera` |
-| `RecordingStorageName`, `RecordingPath`, `ExpectedRetentionDays` | `Get-VmsStorage` + `Get-VmsStorageRetention` |
+| `MAC`, `Firmware`, `Model` | `Get-HardwareSetting` (`MacAddress`, `FirmwareVersion`, `DeviceModelName`) |
+| Live/recorded codec, resolution, FPS | `Get-VmsCameraStream` (`.Settings` hashtable) — not deprecated `Get-Stream` / `Get-CameraSetting` |
+| `RecordingStorageName`, `RecordingPath`, `ExpectedRetentionDays` | `Camera.RecordingStorage` path string → `Get-VmsStorage -ItemPath` + `Get-VmsStorageRetention` |
 | `MediaDatabaseBegin`, `MediaDatabaseEnd`, `ActualRetentionDays`, `MeetsRetentionPolicy` | `Get-PlaybackInfo` (toggle with `Export.IncludePlaybackInfo`) |
 | `UsedSpaceInGB` | `Get-VideoDeviceStatistics` / `Get-RecorderStatusService2` (toggle with `Export.IncludeUsedSpace`) |
 | `PercentRecordedOneWeek` | Report-only — stays null on the fallback path |
@@ -118,7 +120,7 @@ Script **v1.3.0+** runs a SQL preflight (connect + create/verify tables) and ins
 .\Export-MilestoneInventoryToSql.ps1 -ShowDialog -CameraSource Camera
 ```
 
-Confirm the log shows `script 1.3.2+`, `SQL preflight: PASSED`, `ExportRunId=… (created before VMS collect)`, `Used-space cache:…`, `Sample properties [Get-VmsStorage]` / `[Get-PlaybackInfo]`, and `Camera sample mapped filled/blank` lines covering `PrebufferEnabled`, `RecordingStorageName`, and `ExpectedRetentionDays`.
+Confirm the log shows `script 1.3.3+`, `SQL preflight: PASSED`, `ExportRunId=… (created before VMS collect)`, `Sample value [Camera.RecordingStorage] (string): Storage[…]`, `Sample properties [Get-VmsCameraStream…]` / `[Get-VmsStorage]`, and `Camera sample mapped filled/blank` covering `MAC`, `Firmware`, `PrebufferSeconds`, and `RecordingStorageName`.
 
 Rows not seen in the latest successful collection are marked `IsPresentInLastExport = 0` (configurable via `Export.MarkMissingAsAbsent`). They are **not** hard-deleted.
 
