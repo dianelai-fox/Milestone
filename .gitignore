@@ -1,0 +1,17 @@
+# Local non-secret config may still contain environment-specific paths — keep
+# the committed example only. Never commit credentials.
+config/settings.json
+config/*.local.json
+
+# Runtime artifacts
+logs/*.log
+logs/*.csv
+logs/*.xlsx
+!logs/.gitkeep
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
