@@ -5,7 +5,7 @@ Daily export of Milestone XProtect **cameras** and **hardware** into a dedicated
 | | |
 |---|---|
 | **Source** | Milestone XProtect (Management Server) via `Connect-Vms`, `Get-VmsCameraReport`, `Get-VmsHardware` |
-| **Destination** | `AWSCORP-BT8RC7C` → database `MilestoneReports` |
+| **Destination** | `FOXUSWDMSDB308.corp.fox` → database `MilestoneReports` |
 | **Auth (default)** | Windows Integrated Security for SQL; Milestone connection via interactive login or saved profile / Credential Manager |
 | **Safety** | Scripts refuse suspected XProtect/`Surveillance` DB names and never store passwords in the repo |
 
@@ -27,7 +27,7 @@ logs/                          # runtime logs (gitignored except .gitkeep)
 
 ## Prerequisites
 
-1. **Windows** host with network access to the XProtect Management Server and to `AWSCORP-BT8RC7C`.
+1. **Windows** host with network access to the XProtect Management Server and to `FOXUSWDMSDB308.corp.fox`.
 2. **Windows PowerShell 5.1** (recommended for MilestonePSTools / MIP SDK).
 3. Modules:
    ```powershell
@@ -44,14 +44,14 @@ logs/                          # runtime logs (gitignored except .gitkeep)
 ## Configuration (no secrets in git)
 
 ```powershell
-cd <repo-root>
+cd D:\src\milestone
 Copy-Item .\config\settings.example.json .\config\settings.json
 notepad .\config\settings.json
 ```
 
 Set at least:
 
-- `SqlServer.Server` → `AWSCORP-BT8RC7C`
+- `SqlServer.Server` → `FOXUSWDMSDB308.corp.fox`
 - `SqlServer.Database` → `MilestoneReports`
 - `SqlServer.IntegratedSecurity` → `true` (preferred)
 - `Vms.ServerAddress` → your Management Server URL (e.g. `https://vms.example.com`)
@@ -63,7 +63,7 @@ Set at least:
 From an elevated or normal PowerShell session as the account that will own the schedule:
 
 ```powershell
-cd <repo-root>\scripts
+cd D:\src\milestone\scripts
 
 # 1) Connect interactively (saves profile for later non-interactive runs)
 .\Connect-MilestoneVms.ps1 -ShowDialog
@@ -132,7 +132,7 @@ Hardware passwords are **never** exported. Camera report passwords are not reque
 ### Option A — helper script
 
 ```powershell
-cd <repo-root>\scripts
+cd D:\src\milestone\scripts
 .\Register-DailyExportTask.ps1 -DailyAt '02:30'
 # Or as a dedicated account (you will be prompted for the password by Task Scheduler APIs when required):
 .\Register-DailyExportTask.ps1 -DailyAt '02:30' -RunAsUser 'DOMAIN\svc_milestone'
@@ -151,8 +151,8 @@ Get-ScheduledTaskInfo -TaskName 'Milestone Inventory Export to SQL'
 2. Trigger: Daily at your chosen time.
 3. Action: Start a program  
    - Program: `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`  
-   - Arguments: `-NoProfile -ExecutionPolicy Bypass -File "C:\path\to\repo\scripts\Export-MilestoneInventoryToSql.ps1"`  
-   - Start in: `C:\path\to\repo`
+   - Arguments: `-NoProfile -ExecutionPolicy Bypass -File "D:\src\milestone\scripts\Export-MilestoneInventoryToSql.ps1"`  
+   - Start in: `D:\src\milestone`
 4. Ensure that account has already run `Connect-MilestoneVms.ps1 -ShowDialog` once (or has Credential Manager entries).
 
 Logs are written under `logs\export-yyyyMMdd-HHmmss.log`.
@@ -163,7 +163,7 @@ In `settings.json`:
 
 ```json
 "SqlServer": {
-  "Server": "AWSCORP-BT8RC7C",
+  "Server": "FOXUSWDMSDB308.corp.fox",
   "Database": "MilestoneReports",
   "IntegratedSecurity": false,
   "Username": "YOUR_SQL_LOGIN"
@@ -180,7 +180,7 @@ New-StoredCredential -Target 'MilestoneReports/SqlAuth' -UserName 'YOUR_SQL_LOGI
 You can also apply `sql\001_CreateSchema.sql` with SSMS or:
 
 ```powershell
-Invoke-Sqlcmd -ServerInstance AWSCORP-BT8RC7C -Database MilestoneReports -InputFile .\sql\001_CreateSchema.sql -TrustServerCertificate
+Invoke-Sqlcmd -ServerInstance FOXUSWDMSDB308.corp.fox -Database MilestoneReports -InputFile .\sql\001_CreateSchema.sql -TrustServerCertificate
 ```
 
 (`SqlServer` PowerShell module optional — the export script applies the same schema via parameterized `SqlClient`.)

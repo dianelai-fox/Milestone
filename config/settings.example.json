@@ -1,6 +1,6 @@
 {
   "SqlServer": {
-    "Server": "AWSCORP-BT8RC7C",
+    "Server": "FOXUSWDMSDB308.corp.fox",
     "Database": "MilestoneReports",
     "IntegratedSecurity": true,
     "Encrypt": true,
